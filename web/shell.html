@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vibempp</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1f2b33; }
+  canvas { display: block; outline: none; }
+  #load {
+    position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; color: #ddd; font: 15px system-ui, sans-serif; transition: opacity .3s;
+  }
+  #bar { width: 240px; height: 4px; border-radius: 2px; background: #ffffff22; overflow: hidden; }
+  #fill { width: 0; height: 100%; background: #8fd18f; transition: width .15s; }
+  #load.err { color: #ff8a80; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+<div id="load"><div id="msg">Loading vibempp…</div><div id="bar"><div id="fill"></div></div></div>
+<script>
+  const load = document.getElementById("load"), msg = document.getElementById("msg"), fill = document.getElementById("fill");
+  function fail(text) {
+    load.classList.add("err");
+    load.style.opacity = 1;
+    msg.textContent = text;
+  }
+  // big fonts the page downloads after startup (CJK, emoji): text picks them up when they arrive
+  const lazyFonts = [@VIBEMPP_LAZY_FONTS_JS@];
+  var Module = {
+    canvas: document.getElementById("canvas"),
+    print: (t) => console.log(t),
+    printErr: (t) => console.warn(t),
+    setStatus(t) {
+      const m = /\((\d+(?:\.\d+)?)\/(\d+)\)/.exec(t);
+      if (m) fill.style.width = (100 * m[1] / m[2]).toFixed(1) + "%";
+      if (t) msg.textContent = t.replace(/\(.*\)/, "").trim() || "Loading vibempp…";
+    },
+    onRuntimeInitialized() {
+      Module.canvas.focus();
+      FS.mkdirTree("/fonts");
+      for (const name of lazyFonts) {
+        fetch("fonts/" + name)
+          .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(r.status)))
+          .then((b) => {
+            FS.writeFile("/fonts/" + name, new Uint8Array(b));
+            Module.ccall("vibempp_font_ready", null, ["string"], ["/fonts/" + name]);
+          })
+          .catch((e) => console.warn("vibempp: font " + name + " not loaded:", e));
+      }
+      requestAnimationFrame(() => {
+        load.style.opacity = 0;
+        setTimeout(() => (load.style.display = "none"), 300);
+      });
+    },
+    onAbort: (what) => fail("vibempp stopped: " + what),
+  };
+  window.addEventListener("error", (e) => fail("vibempp error: " + e.message));
+  // Pasting: SDL blocks the browser's default for Ctrl/Cmd+V (so no paste event)
+  // and has no browser clipboard. Keep those keys from SDL; the browser then
+  // fires "paste" with the text, which goes into the focused field.
+  window.addEventListener("keydown", (e) => {
+    if (((e.ctrlKey || e.metaKey) && !e.altKey && e.code === "KeyV") || (e.shiftKey && e.code === "Insert"))
+      e.stopImmediatePropagation();
+  }, true);
+  window.addEventListener("paste", (e) => {
+    const t = e.clipboardData && e.clipboardData.getData("text/plain");
+    if (t) Module.ccall("vibempp_paste", null, ["string"], [t]);
+    e.preventDefault();
+  });
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
