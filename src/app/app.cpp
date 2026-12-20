@@ -140,6 +140,35 @@ struct Batch {
     rect(r.x, r.y + t, t, r.h - 2 * t, c);
     rect(r.x + r.w - t, r.y + t, t, r.h - 2 * t, c);
   }
+  // A rounded rect's border, t px wide, anti-aliased on both edges.
+  void rring(const FRect& r, float rad, float t, Rgba c) {
+    rad = std::min({rad, r.w / 2, r.h / 2});
+    if (rad < 1) return outline(r, t, c);
+    const int seg = std::clamp(int(rad * 0.75f), 4, 24);
+    const float cx[4] = {r.x + r.w - rad, r.x + r.w - rad, r.x + rad, r.x + rad};
+    const float cy[4] = {r.y + rad, r.y + r.h - rad, r.y + r.h - rad, r.y + rad};
+    const float a0[4] = {-float(M_PI) / 2, 0, float(M_PI) / 2, float(M_PI)};
+    // the line's middle, half its width in from the edge; clear half a pixel beyond each side
+    const float mid = rad - t / 2, half = t / 2 + 0.5f;
+    const float ro = mid + half, ri = std::max(0.f, mid - half);
+    Rgba clear = c;
+    clear.a = 0;
+    const int n = 4 * (seg + 1);
+    const int base = int(v.size());
+    for (int k = 0; k < 4; k++)
+      for (int i = 0; i <= seg; i++) {
+        const float a = a0[k] + float(M_PI) / 2 * i / seg;
+        const float ca = std::cos(a), sa = std::sin(a);
+        vert(cx[k] + ca * ro, cy[k] + sa * ro, clear);
+        vert(cx[k] + ca * mid, cy[k] + sa * mid, c);
+        vert(cx[k] + ca * ri, cy[k] + sa * ri, clear);
+      }
+    for (int i = 0; i < n; i++) {
+      const int j = (i + 1) % n;
+      const int o0 = base + 3 * i, m0 = o0 + 1, i0 = o0 + 2, o1 = base + 3 * j, m1 = o1 + 1, i1 = o1 + 2;
+      idx.insert(idx.end(), {o0, m0, m1, o0, m1, o1, m0, i0, i1, m0, i1, m1});
+    }
+  }
   // Rounded rect with an anti-aliased edge: a solid core inset by half a pixel
   // plus a one-pixel ring fading to transparent.
   void rrect(const FRect& r, float rad, Rgba c) { rrect_v(r, rad, c, c); }
@@ -439,6 +468,7 @@ struct App::Impl {
   std::map<std::string, std::string> part_hats;              // participant id -> hat id
   std::map<std::string, double> hat_queried;                 // participant id -> when we asked
   std::string my_hat;
+  std::string hat_hovered;  // the Hats tab: the tile under the mouse last frame (previewed)
   double hat_budget = 10, hat_budget_t = 0;
   // Client settings (the site's Client Settings, plus a few of our own).
   struct Prefs {
@@ -777,7 +807,7 @@ struct App::Impl {
     // dark, high-contrast box with a check mark (modals are dark now)
     const bool h = hit(all, layer);
     batch.rrect(box, S(3), v ? acc() : mix(ui(Rgba{0x2e, 0x2e, 0x2e, 255}), ui(Rgba{0x4a, 0x4a, 0x4a, 255}), hover_k(all, h, 2)));
-    batch.outline(box, std::max(1.f, S(1)), v ? acc_text() : ui(Rgba{0xaa, 0xaa, 0xaa, 255}));
+    batch.rring(box, S(3), std::max(1.f, S(1)), v ? acc_text() : ui(Rgba{0xaa, 0xaa, 0xaa, 255}));
     if (v) {
       const float t = std::max(1.5f, S(2));
       line(box.x + S(3), box.y + S(7.5f), box.x + S(6), box.y + S(10.5f), t, ui(kWhite));
@@ -825,10 +855,10 @@ struct App::Impl {
     if (dark) {
       const float k = focused ? appear(focus_t, 250) : 0.f;
       batch.rrect(r, S(2), {0, 0, 0, 70});
-      batch.outline(r, std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, uint8_t(30 + 140 * k)}));
+      batch.rring(r, S(2), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, uint8_t(30 + 140 * k)}));
     } else {
       batch.rrect(r, S(3), focused ? ui(Rgba{0x12, 0x12, 0x14, 255}) : ui(Rgba{0x24, 0x24, 0x26, 255}));
-      batch.outline(r, std::max(1.f, S(1)), focused ? acc() : ui(Rgba{0x55, 0x55, 0x55, 255}));
+      batch.rring(r, S(3), std::max(1.f, S(1)), focused ? acc() : ui(Rgba{0x55, 0x55, 0x55, 255}));
     }
     batch.flush(ren);
     const Rgba fg = dark ? ui(kWhite) : ui(Rgba{0xee, 0xee, 0xee, 255});
@@ -1137,6 +1167,10 @@ struct App::Impl {
       return;
     }
     if (modal != Modal::None) return;
+    if (k.key == SDLK_TAB && !(k.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {  // dock / undock chat
+      set_chat_sidebar(!chat_sidebar);
+      return;
+    }
     for (const Binding& b : kLayout) {
       if (b.sc != k.scancode) continue;
       int oct = 1 + b.oct;
@@ -1322,7 +1356,7 @@ struct App::Impl {
     if (!draw) return h;
     const FRect r{x, y, w, h};
     batch.rrect(r, S(6), {0x8a, 0x10, 0x14, 235});
-    batch.outline(r, std::max(1.f, S(1.5f)), {0xff, 0x45, 0x45, 255});
+    batch.rring(r, S(6), std::max(1.f, S(1.5f)), {0xff, 0x45, 0x45, 255});
     batch.flush(ren);
     Text::NoShadow ns(text);
     text.draw(Font::Bold, kTitle, x + pad, y + pad, {0xff, 0xff, 0xff, 255}, int(tw));
@@ -2349,7 +2383,10 @@ struct App::Impl {
   // The site's dropped crown: shown when nobody holds it (or its holder left),
   // it slides from start to end over 2 s spinning once a second, then shows how
   // long until anyone may take it (15 s after the drop). Click to claim.
-  void draw_dropped_crown(double now) {
+  // Like the site's #crown: 16 px, its top-left corner at the position, above
+  // the bottom bar and cursors. Called twice a frame: first (draw=false) to take
+  // its click before the widgets under it, then late to draw it on top.
+  void draw_dropped_crown(double now, bool draw) {
     const Crown& cr = client.channel().crown;
     if (!client.online() || !cr.present) return;
     if (!cr.participant_id.empty() && client.find(cr.participant_id)) return;  // someone here has it
@@ -2357,26 +2394,28 @@ struct App::Impl {
     const float t = float(std::clamp(since / 2000.0, 0.0, 1.0));  // linear, like the site
     const float x = (cr.start_x + (cr.end_x - cr.start_x) * t) / 100.f * float(W);
     const float y = (cr.start_y + (cr.end_y - cr.start_y) * t) / 100.f * float(H);
-    const float size = S(28);
-    FRect r{x - size / 2, y - size / 2, size, size};
+    const float size = S(16);
+    FRect r{x, y, size, size};
+    if (!draw) {
+      if (hit(r, Base)) want_hand = true;
+      if (clicked(r, Base)) client.give_crown(client.own_id());
+      return;
+    }
     const bool falling = since >= 0 && since < 2000 && !prefs.reduce_motion;
     if (img_crown) {
       batch.flush(ren);
       const double ang = falling ? std::fmod(since / 1000.0, 1.0) * 360.0 : 0.0;
-      blit(img_crown, r.x, r.y - S(2), size / S(16), 1.f, nullptr, ang);
+      blit(img_crown, r.x, r.y, size / S(16), 1.f, nullptr, ang);
     } else {
-      draw_crown_shape(r.x, r.y + S(6), size, {0xff, 0xd7, 0x00, 255});
+      draw_crown_shape(r.x, r.y + S(3), size, {0xff, 0xd7, 0x00, 255});
     }
-    if (since >= 2000 && since < 15000) {
+    if (since >= 2000 && since < 15000) {  // the countdown, small, right after the crown
       char b[16];
       std::snprintf(b, sizeof b, "%ds", int(std::ceil((15000 - since) / 1000)));
-      const float ty = r.y + (size - text.line_height(Font::Normal)) / 2;
-      text.draw(Font::Normal, b, r.x + size + S(4) + 1, ty + 1, {0, 0, 0, 150});
-      text.draw(Font::Normal, b, r.x + size + S(4), ty, kWhite);
+      const float ty = r.y + (size - text.line_height(Font::Small)) / 2;
+      text.draw(Font::Small, b, r.x + size + S(1), ty, kWhite);
     }
-    if (hit(r, Base)) want_hand = true;
     batch.flush(ren);
-    if (clicked(r, Base)) client.give_crown(client.own_id());
   }
 
 
@@ -2579,8 +2618,9 @@ struct App::Impl {
     FRect box{menu_anchor.x, menu_anchor.y + menu_anchor.h + S(4) - (1 - appear(menu_open_t)) * S(10), bw + 2 * pad,
               head_h + float(items.size()) * rh + S(4)};
     box.x = std::clamp(box.x, S(4), std::max(S(4), float(W) - box.w - S(4)));
-    batch.rrect(box, S(4), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
-    batch.outline(box, std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
+    batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});  // shadow
+    batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
+    batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
     const Rgba pc = hex_or(p->color_hex, ui(Rgba{0x77, 0x77, 0x77, 255}));
     batch.rrect({box.x + pad, box.y + pad + (name_h - S(10)) / 2, S(10), S(10)}, S(5), pc);
     batch.rect(box.x + S(1), box.y + head_h - S(1), box.w - S(2), std::max(1.f, S(1)), ui(Rgba{0x3a, 0x3a, 0x3a, 255}));
@@ -3122,21 +3162,23 @@ struct App::Impl {
     SDL_RenderTexture(ren, chat_fade_tex, nullptr, &dst);
   }
 
+  // the docked chat's floating panel, in window coordinates
+  FRect sidebar_panel() const { return {S(4), S(4), std::max(S(20), view_off - S(8)), float(H) - S(8)}; }
   void draw_chat(double now, bool side, float dy = 0) {
     Text::NoShadow no_auto(text);  // chat draws the site's own #888 / #aaa shadow
     const float bar_h = S(40);
     // full width over the piano, like the site; or the whole sidebar
     const float cw = side ? std::max(S(40), view_off - S(12)) : std::max(S(200), float(W) - S(12));
     const float input_h = S(24);
-    const float input_y = side ? float(H) - input_h - S(8) : float(H) - bar_h - input_h - S(6) + dy;
+    const float input_y = side ? float(H) - input_h - S(12) : float(H) - bar_h - input_h - S(6) + dy;
     const bool focused = focus == &chat_input || side;  // the sidebar always shows the full chat
     if (side) {
       // header: title + undock button
-      const float hh = S(30);
-      text.draw(Font::Bold, "Chat", S(12), (hh - text.line_height(Font::Bold)) / 2 + S(2), kWhite);
+      const float hh = S(30), top = S(4);  // inside the floating panel
+      text.draw(Font::Bold, "Chat", S(14), top + (hh - text.line_height(Font::Bold)) / 2 + S(2), kWhite);
       const char* ul = "⇤ Undock";
       const auto us = text.measure(Font::Small, ul);
-      FRect ub{view_off - us.w - S(22), S(5), us.w + S(12), hh - S(6)};
+      FRect ub{view_off - us.w - S(24), top + S(5), us.w + S(12), hh - S(6)};
       if (ub.x > S(60)) {
         const bool uh = hit(ub, Base);
         batch.rrect(ub, S(3), uh ? Rgba{0xff, 0xff, 0xff, 50} : Rgba{0xff, 0xff, 0xff, 20});
@@ -3155,17 +3197,22 @@ struct App::Impl {
     const float area_top = area_bottom - area_h;
     // the open-chat panel rises from behind the bottom bar (and sinks when closed)
     const float k = side ? 1.f : chat_open_anim.pos / 100.f;
-    if (k > 0.001f) {
-      // flat top tucked under the piano (clipped at its edge); rounded in the sidebar
-      const float tuck = side ? S(4) : S(8);
+    if (k > 0.001f && !side) {  // (the sidebar has its own floating panel)
+      // A panel like the dialogs', so open chat stands out from the room behind it:
+      // its flat top tucks under the piano (clipped there, with a highlight along
+      // the edge); a light border and a shadow around the rest.
+      const float tuck = S(10);
       const float ph = area_h + reply_h + input_h + S(8) + tuck;
-      if (!side) {
-        const SDL_Rect pc{0, int(area_top), int(cw + S(12)), int(H)};
-        SDL_SetRenderClipRect(ren, &pc);
-      }
-      batch.rrect({S(6), area_top - tuck + (1 - k) * ph, cw, ph}, S(4), {0, 0, 0, uint8_t(140 * k)});
+      const SDL_Rect pc{0, int(area_top), int(cw + S(16)), int(H)};
+      SDL_SetRenderClipRect(ren, &pc);
+      const FRect pr{S(6), area_top - tuck + (1 - k) * ph, cw, ph};
+      batch.rrect({pr.x + S(2), pr.y + S(4), pr.w, pr.h}, S(8), {0, 0, 0, uint8_t(60 * k)});  // shadow
+      batch.rrect(pr, S(8), ui(Rgba{0x18, 0x18, 0x1a, uint8_t(205 * k)}));
+      batch.rring(pr, S(8), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, uint8_t(55 * k)}));
+      const float top = std::max(area_top, pr.y + tuck);
+      batch.rect(pr.x + S(1), top, pr.w - S(2), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, uint8_t(55 * k)}));
       batch.flush(ren);
-      if (!side) SDL_SetRenderClipRect(ren, nullptr);
+      SDL_SetRenderClipRect(ren, nullptr);
     }
     if (focused) {
       if (in.wheel != 0 && (!side || in.mx < view_off)) chat_sc.target += in.wheel * S(60);
@@ -3497,7 +3544,7 @@ struct App::Impl {
     rc = mix(rc, kWhite, room_list_open ? 0.35f : 0.12f + 0.13f * rk);
     if (!client.online()) rc = {0x44, 0x44, 0x44, 255};
     batch.rrect(rr, S(4), rc);
-    batch.outline(rr, std::max(1.f, S(1)), {0xff, 0xff, 0xff, uint8_t(room_list_open || rhov ? 200 : 110)});
+    batch.rring(rr, S(4), std::max(1.f, S(1)), {0xff, 0xff, 0xff, uint8_t(room_list_open || rhov ? 200 : 110)});
     batch.flush(ren);
     if (img_arrow) {  // like the site: a grey "expand" box with the arrow on the right
       const float ew = S(24);
@@ -3529,8 +3576,9 @@ struct App::Impl {
       room_sc.reset();
       client.subscribe_room_list(room_list_open);
     }
-    // the plain buttons, in the site's order; laid out below, the ones that
-    // don't fit go in the "⋯" menu
+    // the plain buttons: New Room, Play Alone, MIDI, Settings, the room's
+    // (Room Settings, Drop Crown), Sustain, the sound, then staff buttons; laid
+    // out below, the ones that don't fit go in the "⋯" menu
     std::vector<BarItem> items;
     items.push_back({"New Room...", client.online(), false, "new-room-btn", [this](float) { open_modal(Modal::NewRoom); }});
     const bool live = client.online() || client.status() == MppClient::Status::Connecting;
@@ -3540,26 +3588,10 @@ struct App::Impl {
                      }});
     if (midi.available())
       items.push_back({"MIDI In/Out", true, midi_dialog_open(), "midi-btn", [this](float) { toggle_midi_dialog(); }});
+    items.push_back({"Settings", true, false, "settings-btn", [this](float) { open_modal(Modal::Settings); }});
     if (client.is_owner() || (client.online() && client.has_permission("chsetAnywhere")))
       items.push_back({"Room Settings", true, false, "room-settings-btn", [this](float) { open_modal(Modal::RoomSettings); }});
     if (client.is_owner()) items.push_back({"Drop Crown", true, false, nullptr, [this](float) { client.give_crown(""); }});
-    if (client.online()) {  // staff buttons, as on the site, only with the permission
-      const auto& cs = client.channel().settings;
-      if (client.has_permission("clearChat"))
-        items.push_back({"Clear Chat", true, false, "clearchat-btn", [this](float) {
-                           ask("Clear chat", "Are you sure you want to clear chat?", nullptr,
-                               [this](const std::string&) { client.clear_chat(); });
-                         }});
-      if (!cs.lobby && !client.is_owner() &&
-          (client.has_permission("chownAnywhere") || (!cs.owner_id.empty() && cs.owner_id == client.own_user_id())))
-        items.push_back({"Get Crown", true, false, "getcrown-btn", [this](float) { client.give_crown(client.own_id()); }});
-      if (client.has_permission("vanish")) {
-        const Participant* me = client.own();
-        const bool v = me && me->vanished;
-        items.push_back({v ? "Unvanish" : "Vanish", true, v, "vanish-btn", [this, v](float) { client.set_vanish(!v); }});
-      }
-    }
-    items.push_back({"Settings", true, false, "settings-btn", [this](float) { open_modal(Modal::Settings); }});
     items.push_back({client.auto_sustain() ? "Sustain: auto" : "Sustain: pedal", true, client.auto_sustain(), nullptr,
                      [this](float) { client.set_auto_sustain(!client.auto_sustain()); }});
     if (audio.is_open()) {
@@ -3577,6 +3609,22 @@ struct App::Impl {
                          sound_sc.reset();
                          if (sound_list_open) sf_files = AudioOut::find_soundfonts();
                        }});
+    }
+    if (client.online()) {  // staff buttons, last,, only with the permission
+      const auto& cs = client.channel().settings;
+      if (client.has_permission("clearChat"))
+        items.push_back({"Clear Chat", true, false, "clearchat-btn", [this](float) {
+                           ask("Clear chat", "Are you sure you want to clear chat?", nullptr,
+                               [this](const std::string&) { client.clear_chat(); });
+                         }});
+      if (!cs.lobby && !client.is_owner() &&
+          (client.has_permission("chownAnywhere") || (!cs.owner_id.empty() && cs.owner_id == client.own_user_id())))
+        items.push_back({"Get Crown", true, false, "getcrown-btn", [this](float) { client.give_crown(client.own_id()); }});
+      if (client.has_permission("vanish")) {
+        const Participant* me = client.own();
+        const bool v = me && me->vanished;
+        items.push_back({v ? "Unvanish" : "Vanish", true, v, "vanish-btn", [this, v](float) { client.set_vanish(!v); }});
+      }
     }
 
     // Right side: the volume (the connection status is in the top-right corner).
@@ -3704,8 +3752,9 @@ struct App::Impl {
     };
     const SDL_Rect box_clip = clip_to_box({int(box.x), int(box.y), int(box.w) + 1, int(box.h) + 1});
     SDL_SetRenderClipRect(ren, &box_clip);
-    batch.rrect(box, S(4), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
-    batch.outline(box, std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
+    batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});  // shadow
+    batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
+    batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
     batch.rect(box.x + S(1), box.y + head_h - S(1), box.w - S(2), std::max(1.f, S(1)), ui(Rgba{0x3a, 0x3a, 0x3a, 255}));
     batch.flush(ren);
     const Rgba dim = ui(Rgba{0x99, 0x99, 0x99, 255});
@@ -3900,7 +3949,7 @@ struct App::Impl {
     const float cw = std::max(ts.w, ss.w) + S(48), ch = ts.h + ss.h + S(38);
     FRect card{(float(W) - cw) / 2, (float(H) - ch) / 2 + (1 - k) * S(10), cw, ch};
     batch.rrect(card, S(6), ui(Rgba{0x1c, 0x1c, 0x1c, uint8_t(245 * k)}));
-    batch.outline(card, std::max(1.f, S(1)), fade_in(acc(230), k));
+    batch.rring(card, S(6), std::max(1.f, S(1)), fade_in(acc(230), k));
     batch.flush(ren);
     text.draw(Font::Bold, title, card.x + (cw - ts.w) / 2, card.y + S(15), fade_in(ui(kWhite), k));
     text.draw(Font::Small, sub, card.x + (cw - ss.w) / 2, card.y + S(15) + ts.h + S(8),
@@ -3949,8 +3998,9 @@ struct App::Impl {
     const float h = std::min(float(H) - bar_h - S(60), head_h + list_full + foot_h + S(4));
     FRect box{std::clamp(sound_anchor_x, S(8), std::max(S(8), float(W) - w - S(8))),
               float(H) - bar_h - h - S(4) + (1 - appear(sound_open_t)) * S(14), w, h};
-    batch.rrect(box, S(4), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
-    batch.outline(box, std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
+    batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});  // shadow
+    batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
+    batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
     batch.rect(box.x + S(1), box.y + head_h - S(1), box.w - S(2), std::max(1.f, S(1)), ui(Rgba{0x3a, 0x3a, 0x3a, 255}));
     batch.flush(ren);
     text.draw(Font::Bold, audio.loading() ? "Sounds (loading…)" : "Sounds", box.x + S(10),
@@ -4023,8 +4073,9 @@ struct App::Impl {
     const float h = pad * 2 + rh * float(more_items.size()) + (more_has_volume ? S(36) : 0);
     FRect box{std::clamp(more_rect.x + more_rect.w - w, S(8), std::max(S(8), float(W) - w - S(8))),
               float(H) - bar_h - h - S(4) + (1 - appear(more_open_t)) * S(10), w, h};
-    batch.rrect(box, S(4), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
-    batch.outline(box, std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
+    batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});  // shadow
+    batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
+    batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
     batch.flush(ren);
     float y = box.y + pad;
     if (more_has_volume) {
@@ -4197,7 +4248,7 @@ struct App::Impl {
     {
       const bool h = hit(ban_select_rect, ModalL) && !ban_list_open;
       batch.rrect(ban_select_rect, S(3), mix(ui(Rgba{0x2a, 0x2a, 0x2a, 255}), ui(Rgba{0x3a, 0x3a, 0x3a, 255}), hover_k(ban_select_rect, h, 6)));
-      batch.outline(ban_select_rect, std::max(1.f, S(1)), ui(Rgba{0x66, 0x66, 0x66, 255}));
+      batch.rring(ban_select_rect, S(3), std::max(1.f, S(1)), ui(Rgba{0x66, 0x66, 0x66, 255}));
       batch.flush(ren);
       const auto lh = text.line_height(Font::Normal);
       text.draw(Font::Normal, std::string(kBanReasons[ban_reason].second) + "", x + S(6), y + (fh - lh) / 2, dark,
@@ -4248,7 +4299,7 @@ struct App::Impl {
     r.y = std::clamp(r.y, S(4), std::max(S(4), float(H) - r.h - S(4)));
     ban_list_rect = r;
     batch.rrect(r, S(4), ui(Rgba{0x24, 0x24, 0x26, 250}));
-    batch.outline(r, std::max(1.f, S(1)), ui(Rgba{0x66, 0x66, 0x66, 255}));
+    batch.rring(r, S(4), std::max(1.f, S(1)), ui(Rgba{0x66, 0x66, 0x66, 255}));
     batch.flush(ren);
     for (int i = 0; i < n; i++) {
       FRect row{r.x + S(2), r.y + S(2) + rh * float(i), r.w - S(4), rh};
@@ -4390,9 +4441,9 @@ struct App::Impl {
     const float help_h = text.measure(Font::Small, help, int(fw)).h;
     const float mh = S(258) + help_h + S(36) + (discord_status.empty() ? 0 : S(18));
     FRect box{(float(W) - mw) / 2, (float(H) - mh) / 2 + (1 - ap) * S(20), mw, mh};
-    batch.rrect({box.x + S(3), box.y + S(5), box.w, box.h}, S(8), {0, 0, 0, uint8_t(80 * ap)});  // shadow
-    batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1e, 222}));  // translucent: the room shows through
-    batch.outline(box, std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
+    batch.rrect({box.x + S(3), box.y + S(5), box.w, box.h}, S(10), {0, 0, 0, uint8_t(80 * ap)});  // shadow
+    batch.rrect(box, S(10), ui(Rgba{0x1c, 0x1c, 0x1e, 222}));  // translucent: the room shows through
+    batch.rring(box, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
     batch.flush(ren);
     const Rgba dark = ui(Rgba{0xee, 0xee, 0xee, 255}), grey = ui(Rgba{0xaa, 0xaa, 0xaa, 255});
     float x = box.x + S(16), y = box.y + S(14);
@@ -4458,9 +4509,9 @@ struct App::Impl {
     const float mw = std::min(S(580), float(W) - S(20)), mh = std::min(S(440), float(H) - S(20));
     FRect box{(float(W) - mw) / 2, (float(H) - mh) / 2 + (1 - ap) * S(24), mw, mh};
     const Rgba panel = ui(Rgba{0x30, 0x30, 0x32, 170}), dimtxt = ui(Rgba{0xa8, 0xa8, 0xa8, 255}), accent = acc();
-    batch.rrect({box.x + S(3), box.y + S(5), box.w, box.h}, S(8), {0, 0, 0, uint8_t(80 * ap)});  // shadow
-    batch.rrect(box, S(8), ui(Rgba{0x18, 0x18, 0x1a, 215}));  // translucent: the room shows through
-    batch.outline(box, std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
+    batch.rrect({box.x + S(3), box.y + S(5), box.w, box.h}, S(10), {0, 0, 0, uint8_t(80 * ap)});  // shadow
+    batch.rrect(box, S(10), ui(Rgba{0x18, 0x18, 0x1a, 215}));  // translucent: the room shows through
+    batch.rring(box, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
     batch.flush(ren);
     text.draw(Font::Large, "Settings", box.x + S(16), box.y + S(12), ui(kWhite));
     {  // close
@@ -4544,7 +4595,10 @@ struct App::Impl {
     if (over && in.wheel != 0) settings_sc.target -= in.wheel * S(50);
     float y = content.y + S(10) - settings_sc.pos;
     const float x0 = content.x + S(16) + ox, x1 = content.x + content.w - S(16) + ox;
-    auto fade = [&](Rgba c) { return with_alpha(c, ca); };
+    auto fade = [&](Rgba c) {  // the panel's fade, on top of the color's own alpha
+      c.a = uint8_t(float(c.a) * std::clamp(ca, 0.f, 1.f));
+      return c;
+    };
     const bool row_input_ok = over && top_layer == ModalL;
     auto section = [&](std::string_view t) {
       y += S(4);
@@ -4882,7 +4936,46 @@ struct App::Impl {
         text.draw(Font::Small, "Others with the MPP hats script (or vibempp) see it on your name, cursor and chat.", x0, y,
                   fade(dimtxt), int(x1 - x0));
         y += text.measure(Font::Small, "x", int(x1 - x0)).h + S(10);
-        const float tw = S(66), th = S(62), g = S(4);
+        {  // preview: your name badge and cursor label wearing the hovered hat (else your own)
+          const std::string& pid = hat_hovered.empty() ? my_hat : (hat_hovered == "-" ? std::string() : hat_hovered);
+          const SiteImg* hat = pid.empty() ? nullptr : hat_image(pid);
+          const Participant* me = client.online() ? client.find(client.own_id()) : nullptr;
+          const std::string nm = me && !me->name.empty() ? me->name : "Anonymous";
+          const Rgba col = me ? me->color : Rgba{0x55, 0x55, 0x55, 255};
+          const FRect box{x0, y, x1 - x0, S(64)};
+          batch.rrect(box, S(6), fade(ui(Rgba{0x00, 0x00, 0x00, 70})));
+          // name badge, like the top bar: the hat 4 px in, 8 px up
+          const auto ns = text.measure(Font::Normal, nm);
+          const float bh = ns.h + S(6);
+          const FRect badge{box.x + S(24), box.y + (box.h - bh) / 2 + S(4), ns.w + S(14), bh};
+          batch.rrect(badge, S(3), fade(col));
+          // cursor label, like on the piano: the hat right after the name
+          const float cx = badge.x + badge.w + S(48), cy = box.y + S(8);
+          const float lh = ns.h + S(2), hs = hat ? std::round(lh * 16.f / 18.f) : 0.f;
+          const float lx = cx + S(10), ly = cy + S(24);
+          const float lw = ns.w + S(10) + (hat ? hs - S(5) : 0.f);
+          batch.rrect({lx, ly, lw, lh}, S(3), fade(col));
+          batch.flush(ren);
+          if (img_cursor) blit(img_cursor, cx - S(2) * 1.15f, cy - S(2) * 1.15f, 1.15f, ca);
+          text.draw(Font::Normal, nm, badge.x + S(7), badge.y + (badge.h - ns.h) / 2, fade(kWhite));
+          text.draw(Font::Normal, nm, lx + S(5), ly + S(1), fade(kWhite));
+          if (hat) {
+            blit(*hat, badge.x + S(4), badge.y - S(8), 1, ca);
+            blit(*hat, lx + S(5) + ns.w, ly - std::round(hs * 6.f / 16.f), hs / S(16), ca);
+          }
+          std::string cap = "Your hat";
+          const std::string& shown = hat_hovered.empty() ? my_hat : (hat_hovered == "-" ? std::string() : hat_hovered);
+          std::string shown_name = "None";
+          for (const auto& [hid, hn] : hat_list)
+            if (hid == shown) shown_name = hn;
+          cap = (hat_hovered.empty() ? "Your hat: " : "Preview: ") + shown_name;
+          const auto cs = text.measure(Font::Small, cap);
+          text.draw(Font::Small, cap, box.x + box.w - cs.w - S(10), box.y + S(6), fade(dimtxt));
+          y += box.h + S(12);
+        }
+        std::string hovered_now;
+        const float name_lh = text.line_height(Font::Small);
+        const float tw = S(88), th = S(6) + S(32) + S(4) + 2 * name_lh + S(5), g = S(4);
         const int cols = std::max(1, int((x1 - x0 + g) / (tw + g)));
         const float gx = x0 + ((x1 - x0) - (float(cols) * (tw + g) - g)) / 2;
         for (int i = 0; i <= int(hat_list.size()); i++) {
@@ -4892,9 +4985,10 @@ struct App::Impl {
           if (t.y + t.h < content.y || t.y > content.y + content.h) continue;  // off screen
           const bool sel = id == my_hat, h = row_input_ok && t.contains(in.mx, in.my);
           const float hk = hover_k(src_hash(id) * 7ull + 77, h);
+          if (h) hovered_now = id.empty() ? "-" : id;
           if (sel) batch.rrect(t, S(5), fade(acc_dim(0.25f)));
           if (hk > 0) batch.rrect(t, S(5), fade(ui(Rgba{0xff, 0xff, 0xff, uint8_t(22 * hk)})));
-          if (sel) batch.outline(t, std::max(1.f, S(2)), fade(acc()));
+          if (sel) batch.rring(t, S(5), std::max(1.f, S(2)), fade(acc()));
           batch.flush(ren);
           const float isz = S(32);
           if (const SiteImg* im = i ? hat_image(id) : nullptr) {
@@ -4903,21 +4997,43 @@ struct App::Impl {
             const auto xs = text.measure(Font::Large, "✕");
             text.draw(Font::Large, "✕", t.x + (t.w - xs.w) / 2, t.y + S(6) + (isz - xs.h) / 2, fade(dimtxt));
           }
-          std::string nm = name;
-          if (text.measure(Font::Small, nm).w > tw - S(6)) {  // cut to fit, with an ellipsis
-            while (!nm.empty() && text.measure(Font::Small, nm + "…").w > tw - S(6)) {
-              nm.pop_back();
-              while (!nm.empty() && (static_cast<unsigned char>(nm.back()) & 0xC0) == 0x80) nm.pop_back();
+          // the name on up to two centered lines, cut with an ellipsis only if it still doesn't fit
+          const float maxw = tw - S(6);
+          auto cut = [&](std::string s) {
+            if (text.measure(Font::Small, s).w <= maxw) return s;
+            while (!s.empty() && text.measure(Font::Small, s + "…").w > maxw) {
+              s.pop_back();
+              while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) s.pop_back();
             }
-            nm += "…";
+            while (!s.empty() && s.back() == ' ') s.pop_back();
+            return s + "…";
+          };
+          std::string l1 = name, l2;
+          if (text.measure(Font::Small, name).w > maxw) {  // break at the last space that fits
+            size_t brk = std::string::npos;
+            for (size_t p = name.find(' '); p != std::string::npos; p = name.find(' ', p + 1))
+              if (text.measure(Font::Small, std::string_view(name).substr(0, p)).w <= maxw) brk = p;
+              else break;
+            if (brk != std::string::npos) {
+              l1 = name.substr(0, brk);
+              l2 = cut(name.substr(brk + 1));
+            } else {
+              l1 = cut(name);
+            }
           }
-          const auto ns = text.measure(Font::Small, nm);
-          text.draw(Font::Small, nm, t.x + (t.w - ns.w) / 2, t.y + S(6) + isz + S(4), fade(ui(kWhite)));
+          float ly = t.y + S(6) + isz + S(4);
+          for (const std::string* ln : {&l1, &l2}) {
+            if (ln->empty()) continue;
+            const auto ns = text.measure(Font::Small, *ln);
+            text.draw(Font::Small, *ln, t.x + (t.w - ns.w) / 2, ly, fade(ui(kWhite)));
+            ly += name_lh;
+          }
           if (h && in.pressed && !in.consumed) {
             in.consumed = true;
             if (id != my_hat) set_my_hat(id);
           }
         }
+        hat_hovered = hovered_now;
         const int rows = (int(hat_list.size()) + 1 + cols - 1) / cols;
         y += float(rows) * (th + g) + S(8);
         break;
@@ -4970,7 +5086,7 @@ struct App::Impl {
     {
       const bool h = hit(ok, ModalL);
       batch.rrect(ok, S(5), mix(ui(Rgba{0x11, 0x11, 0x11, 255}), ui(Rgba{0x22, 0x22, 0x22, 255}), hover_k(ok, h, 11)));
-      batch.outline(ok, std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
+      batch.rring(ok, S(5), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
       batch.flush(ren);
       const auto ts = text.measure(Font::Large, "Ok");
       text.draw(Font::Large, "Ok", ok.x + (ok.w - ts.w) / 2, ok.y + (ok.h - ts.h) / 2, ui(kWhite));
@@ -5045,9 +5161,9 @@ struct App::Impl {
                : modal == Modal::SiteBan      ? S(370) + (ban_error.empty() ? 0 : S(18))
                                               : S(104) + prompt_h + (prompt_field ? S(34) : 0);
     FRect box{(float(W) - mw) / 2, (float(H) - mh) / 2 + (1 - ap) * S(20), mw, mh};
-    batch.rrect({box.x + S(3), box.y + S(5), box.w, box.h}, S(8), {0, 0, 0, uint8_t(80 * ap)});  // shadow
-    batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1e, 222}));  // translucent: the room shows through
-    batch.outline(box, std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
+    batch.rrect({box.x + S(3), box.y + S(5), box.w, box.h}, S(10), {0, 0, 0, uint8_t(80 * ap)});  // shadow
+    batch.rrect(box, S(10), ui(Rgba{0x1c, 0x1c, 0x1e, 222}));  // translucent: the room shows through
+    batch.rring(box, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
     batch.flush(ren);
     const Rgba dark = ui(Rgba{0xee, 0xee, 0xee, 255});
     float x = box.x + S(16), y = box.y + S(14);
@@ -5195,7 +5311,7 @@ struct App::Impl {
         // where a device's name would start (fade_in keeps the colors' own alpha)
         FRect er{lx, y + S(3), rw, rowh - S(6)};
         batch.rrect(er, S(6), fade_in(ui(Rgba{0xff, 0xff, 0xff, 6}), a));
-        batch.outline(er, std::max(1.f, S(1)), fade_in(ui(Rgba{0xff, 0xff, 0xff, 26}), a));
+        batch.rring(er, S(6), std::max(1.f, S(1)), fade_in(ui(Rgba{0xff, 0xff, 0xff, 26}), a));
         batch.flush(ren);
         const char* msg = outputs ? "No outputs connected" : "No inputs connected";
         const auto ms = text.measure(Font::Normal, msg);
@@ -5608,17 +5724,19 @@ struct App::Impl {
     if (docked) {  // the chat sidebar, in window coordinates
       const float save = in.mx;
       in.mx = raw_mx;
-      // a little see-through: the room's gradient continues behind a dark panel
+      // the room's background as usual, with chat in a floating panel over it (like the dialogs)
       {
         const SDL_Rect sc{0, 0, int(view_off), H};
         SDL_SetRenderClipRect(ren, &sc);
         batch.rect(0, 0, view_off, float(H), room_color2());  // beyond the gradient's edge
         batch.flush(ren);
         draw_background(view_off);
-        SDL_SetRenderClipRect(ren, nullptr);
-        const Rgba rc = room_color();
-        batch.rect(0, 0, view_off, float(H), {uint8_t(rc.r / 5), uint8_t(rc.g / 5), uint8_t(rc.b / 5), 165});
+        const FRect panel = sidebar_panel();
+        batch.rrect({panel.x + S(2), panel.y + S(4), panel.w, panel.h}, S(10), {0, 0, 0, 60});  // shadow
+        batch.rrect(panel, S(10), ui(Rgba{0x1c, 0x1c, 0x1e, 150}));
+        batch.rring(panel, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 34}));
         batch.flush(ren);
+        SDL_SetRenderClipRect(ren, nullptr);
       }
       if (chat_sidebar) sidebar_resize_handle();  // before chat, so the edge gets the click first
       SDL_Rect sc{0, 0, int(view_off), H};
@@ -5651,7 +5769,7 @@ struct App::Impl {
     // Widgets are drawn back to front but must receive clicks front to back:
     // popups/modals are drawn last yet own the click via top_layer.
     draw_piano_spun(now);  // fades out with "Hide piano"
-    draw_dropped_crown(now);
+    draw_dropped_crown(now, false);  // its click first: it's drawn on top below
     draw_corner_info();
     draw_names();
     draw_room_notice();  // under the cursors, like the site's z-order
@@ -5666,6 +5784,7 @@ struct App::Impl {
     }
     if (!chat_open || docked) draw_cursors();
     draw_bottom_bar();
+    draw_dropped_crown(now, true);  // above the bar and cursors, like the site's
     draw_notifications(now);
     draw_room_list();
     draw_sound_list();
@@ -5693,6 +5812,7 @@ struct App::Impl {
         // (the site's velocityFromMouseY), not from where on the key you click
         vel = 0.1f + local_vel_y * 0.6f;
         client.press(k, vel);
+        if (focus == &chat_input) set_focus(nullptr);  // playing closes chat, like clicking elsewhere
       } else if (focus == &chat_input && in.mx >= 0) {
         set_focus(nullptr);
       }

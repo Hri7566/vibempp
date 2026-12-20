@@ -188,6 +188,7 @@ mpp-server), use `--url ws://host:port --origin ''`.
 | Backspace | toggle auto-sustain |
 | Enter / Esc | open chat and send / close |
 | F3 | performance overlay |
+| Tab | dock / undock chat in the sidebar (in a text box: complete an @mention, or leave the box) |
 | F11 / Alt+Enter | fullscreen (desktop; also in Settings → Appearance) |
 | Ctrl + = / − / 0 | UI scale up / down / reset (also a slider in Settings → Appearance) |
 | click a name | mute notes/chat, DM, copy ID, staff actions (yours: name & color) |
