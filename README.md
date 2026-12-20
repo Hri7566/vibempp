@@ -33,6 +33,8 @@ renders with SDL3 (GPU-accelerated) and synthesizes its own piano sound.
   in the bottom bar. Fonts are found in `~/.local/share/vibempp/soundfonts`, `~/.local/share/soundfonts`,
   `~/Documents`, `~/Music` and `/usr/share/soundfonts`; `MPPClassic.sf2` is the default when present.
   Multi-preset (GM) fonts list their presets. `--sound FILE|builtin` picks one from the command line.
+  You can also **drag a `.sf2` onto the window**: an overlay shows while you drag, then a notice says
+  it's loading and whether it worked (other files are refused with a message). The file is used where it is.
 - **Rooms**: room selector (the room's color, ◀ ▶ to go back/forward through rooms visited), room list
   (`+ls`/`-ls`, with the site's no-chat/crownsolo icons), new room, room settings and drop/give crown for
   the owner, kickban, Play Alone like the site (a hidden `Room<random>` with an invite link), auto-reconnect.
@@ -118,6 +120,8 @@ the command line, e.g. `http://localhost:8000/?url=ws://127.0.0.1:8765&no-login`
   site's origin picks up the site's login.
 - Copy and paste use the system clipboard (Ctrl+C/X/V; the token screen's Paste button may ask for permission).
 - Emoji are drawn by the browser's own emoji font, since the WebAssembly FreeType has no colour bitmaps.
+- SoundFonts: drop `.sf2` files on the page. They're kept in the browser (IndexedDB) and listed in the
+  ♪ menu from then on, along with the bundled one; hover one there and click × to remove it.
 - MIDI devices work through Web MIDI (Chrome, Edge, Firefox) once the browser's permission prompt is
   allowed; the chosen ports are remembered and reopened. Use them in MIDI In/Out like natively.
 - Noto Sans and small script fonts are bundled; the CJK and emoji fonts download in the background and text

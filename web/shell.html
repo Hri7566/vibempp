@@ -38,6 +38,21 @@
       if (m) fill.style.width = (100 * m[1] / m[2]).toFixed(1) + "%";
       if (t) msg.textContent = t.replace(/\(.*\)/, "").trim() || "Loading vibempp…";
     },
+    // /user keeps files between visits (SoundFonts dropped on the page) in IndexedDB;
+    // main() waits for it, so a saved SoundFont choice can load at startup
+    preRun: [() => {
+      try {
+        FS.mkdir("/user");
+        FS.mount(IDBFS, {}, "/user");  // from -lidbfs.js
+        Module.addRunDependency("idbfs");
+        FS.syncfs(true, (err) => {
+          if (err) console.warn("vibempp: saved files:", err);
+          Module.removeRunDependency("idbfs");
+        });
+      } catch (e) {
+        console.warn("vibempp: no saved files:", e);
+      }
+    }],
     onRuntimeInitialized() {
       Module.canvas.focus();
       FS.mkdirTree("/fonts");
@@ -61,10 +76,22 @@
   // Pasting: SDL blocks the browser's default for Ctrl/Cmd+V (so no paste event)
   // and has no browser clipboard. Keep those keys from SDL; the browser then
   // fires "paste" with the text, which goes into the focused field.
-  window.addEventListener("keydown", (e) => {
-    if (((e.ctrlKey || e.metaKey) && !e.altKey && e.code === "KeyV") || (e.shiftKey && e.code === "Insert"))
-      e.stopImmediatePropagation();
-  }, true);
+  // Keys SDL must not see: it cancels the browser's action for every function key and
+  // Ctrl combination. Paste is handled by the "paste" listener below; the rest are
+  // the browser's own: reload, devtools, address bar, fullscreen.
+  function browserKey(e) {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && e.code === "KeyV") return true;              // paste
+    if (e.shiftKey && e.code === "Insert") return true;                  // paste
+    if (e.code === "F5" || (mod && !e.altKey && e.code === "KeyR")) return true;  // reload (+Shift: hard)
+    if (e.code === "F12" || e.code === "F11") return true;               // devtools, fullscreen
+    if (mod && e.shiftKey && ["KeyI", "KeyJ", "KeyC"].includes(e.code)) return true;  // devtools
+    if (e.metaKey && e.altKey && ["KeyI", "KeyJ", "KeyC"].includes(e.code)) return true;  // devtools (Mac)
+    if (mod && !e.altKey && !e.shiftKey && e.code === "KeyL") return true;  // address bar
+    return false;
+  }
+  window.addEventListener("keydown", (e) => { if (browserKey(e)) e.stopImmediatePropagation(); }, true);
+  window.addEventListener("keyup", (e) => { if (browserKey(e)) e.stopImmediatePropagation(); }, true);
   window.addEventListener("paste", (e) => {
     const t = e.clipboardData && e.clipboardData.getData("text/plain");
     if (t) Module.ccall("vibempp_paste", null, ["string"], [t]);

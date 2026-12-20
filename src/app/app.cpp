@@ -44,6 +44,10 @@ EM_JS(void, web_clipboard_write, (const char* t), {
   const s = UTF8ToString(t);
   if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(s).catch((e) => console.warn("vibempp: copy:", e.message));
 });
+// write /user (IndexedDB, mounted by shell.html) back to the browser's storage
+EM_JS(void, web_fs_sync, (), {
+  FS.syncfs(false, function(err) { if (err) console.warn("vibempp: saving files:", err); });
+});
 EM_JS(char*, web_user_agent, (), { return stringToNewUTF8(navigator.userAgent || ""); });
 // for buttons ("Paste"): asks the browser for the clipboard (it may prompt)
 EM_JS(void, web_clipboard_request, (), {
@@ -413,6 +417,9 @@ struct App::Impl {
   };
   Smooth chat_sc, room_sc, sound_sc;
   Smooth chat_open_anim;  // 0..100: the open-chat panel sliding up
+  float room_chat_k = 1;  // 1: the room allows chat, 0: hidden (fades between)
+  SDL_Texture* chat_fade_tex = nullptr;  // chat drawn here while it fades
+  int chat_fade_w = 0, chat_fade_h = 0;
   // Images from the official site's client/ folder, loaded at run time (the
   // site is GPL-3.0, so they are not copied into this repo). Missing ones fall
   // back to drawn shapes.
@@ -875,7 +882,10 @@ struct App::Impl {
     if (!in.held && drag_field == &v) drag_field = nullptr;
   }
 
+  // the room's "chat" setting: off hides chat for everyone, like the site
+  bool room_chat_on() const { return !client.online() || client.channel().settings.chat; }
   void set_focus(std::string* f) {
+    if (f == &chat_input && !room_chat_on()) f = nullptr;
     if (f == focus) return;
     if (focus == &chat_input) reply = {};  // leaving the chat box drops a pending reply
     focus = f;
@@ -1558,6 +1568,16 @@ struct App::Impl {
         }
         break;
       case SDL_EVENT_MOUSE_WHEEL: in.wheel += e.wheel.y; break;
+      // SoundFont drag and drop (SDL's browser port does this too: files land in /tmp/filedrop)
+      case SDL_EVENT_DROP_BEGIN:
+      case SDL_EVENT_DROP_POSITION:
+        drag_over = true;
+        drag_seen = Clock::ms();
+        break;
+      case SDL_EVENT_DROP_COMPLETE: drag_over = false; break;
+      case SDL_EVENT_DROP_FILE:
+        if (e.drop.data) dropped_files.emplace_back(e.drop.data);
+        break;
       case SDL_EVENT_WINDOW_FOCUS_GAINED:
         title_alert = false;  // like the site: coming back clears the alert
         break;
@@ -1981,8 +2001,55 @@ struct App::Impl {
     return it == icons.end() ? nullptr : &it->second;
   }
   const SiteImg* bar_icon(const BarItem& it) const {
-    if (it.id && std::string_view(it.id) == "sound-btn") return icon("sound-select");
+    if (it.id && std::string_view(it.id) == "sound-btn") {
+      if (const SiteImg* ic = icon("sound-select")) return ic;
+      return note_icon();  // drawn: fonts' ♪ glyphs sit at very different heights
+    }
     return bar_icon(it.label);
+  }
+  // An eighth note (♪) drawn into a texture at the button's pixel size, so it
+  // looks the same everywhere (Noto's ♪, used in the browser, sits on the baseline).
+  mutable SiteImg note_img;
+  mutable int note_img_px = 0;
+  const SiteImg* note_icon() const {
+    const int px = std::max(8, int(std::lround(S(16))));
+    if (px == note_img_px && note_img.t) return &note_img;
+    if (note_img.t) SDL_DestroyTexture(note_img.t);
+    note_img = {};
+    note_img_px = px;
+    SDL_Surface* s = SDL_CreateSurface(px, px, SDL_PIXELFORMAT_RGBA32);
+    if (!s) return nullptr;
+    // shape on a 16x16 grid: tilted oval head, stem, curved flag
+    auto inside = [](float x, float y) {
+      const float a = -0.38f, c = std::cos(a), sn = std::sin(a);
+      const float dx = x - 6.0f, dy = y - 12.2f, ex = dx * c + dy * sn, ey = -dx * sn + dy * c;
+      if (ex * ex / (3.2f * 3.2f) + ey * ey / (2.2f * 2.2f) <= 1) return true;
+      if (x >= 8.15f && x <= 9.4f && y >= 1.6f && y <= 12.0f) return true;
+      for (int i = 0; i <= 32; i++) {
+        const float t = float(i) / 32, u = 1 - t;
+        const float bx = u * u * 8.8f + 2 * u * t * 14.6f + t * t * 12.6f;
+        const float by = u * u * 2.1f + 2 * u * t * 4.6f + t * t * 10.0f;
+        const float r = 1.1f - 0.6f * t;
+        if ((x - bx) * (x - bx) + (y - by) * (y - by) <= r * r) return true;
+      }
+      return false;
+    };
+    const float g = 16.f / float(px);
+    for (int py = 0; py < px; py++) {
+      uint8_t* row = static_cast<uint8_t*>(s->pixels) + py * s->pitch;
+      for (int pxx = 0; pxx < px; pxx++) {
+        int hits = 0;  // 4x4 supersampling
+        for (int sy = 0; sy < 4; sy++)
+          for (int sx = 0; sx < 4; sx++)
+            hits += inside((float(pxx) + (float(sx) + 0.5f) / 4) * g, (float(py) + (float(sy) + 0.5f) / 4) * g);
+        row[pxx * 4 + 0] = row[pxx * 4 + 1] = row[pxx * 4 + 2] = 255;
+        row[pxx * 4 + 3] = uint8_t(hits * 255 / 16);
+      }
+    }
+    note_img.t = SDL_CreateTextureFromSurface(ren, s);
+    SDL_DestroySurface(s);
+    note_img.w = note_img.h = 16;  // logical size: blit() scales by S(), i.e. 1:1 pixels
+    return note_img.t ? &note_img : nullptr;
   }
   const SiteImg* bar_icon(std::string_view label) const {
     if (!prefs.button_icons) return nullptr;
@@ -2184,7 +2251,7 @@ struct App::Impl {
       const SiteImg* img;
       float x, y, size;
     };
-    std::vector<Hatted> hatted;  // hats: on the label's left end, straddling its top like the crown
+    std::vector<Hatted> hatted;  // hats: after the name (or beside the crown), like the hats script
     for (auto& up : ppl) {
       const Participant& p = *up;
       if (!show_own_cursor && p.id == client.own_id()) continue;
@@ -2224,12 +2291,22 @@ struct App::Impl {
       const bool has_crown = client.channel().crown.present && client.channel().crown.participant_id == p.id;
       const float cs = has_crown ? std::round(box_h * 16.f / 17.f) : 0.f;
       const float gap = has_crown ? S(2) : 0.f;
-      batch.rrect({lx, ly, sz.w + S(10) + gap + cs, box_h}, S(3), p.color);
+      // Hats, placed like the hats script (measured in the browser with the site's
+      // CSS: a 16 px hat on an 18 px label, scaled with the label here):
+      //  - normally right after the name: the label widens by the hat, whose right
+      //    edge is flush with the label's and whose top is 6 px above the label's;
+      //  - with the crown, 17 px in from the label's right edge, 6 px up (over the
+      //    end of the name, beside the crown), and the label doesn't widen.
+      const SiteImg* hat = hat_of(p.id);
+      const float hs = hat ? std::round(box_h * 16.f / 18.f) : 0.f;
+      const float hat_w = hat && !has_crown ? hs - S(5) : 0.f;  // the hat replaces the right padding
+      const float label_w = sz.w + S(10) + gap + cs + hat_w;
+      batch.rrect({lx, ly, label_w, box_h}, S(3), p.color);
       labels.push_back({lx + S(5), ly + S(1), &p});
       if (has_crown) crowned.push_back({lx + S(5) + sz.w + gap, ly - std::round(cs * 7.f / 16.f), cs});
-      if (const SiteImg* h = hat_of(p.id)) {
-        const float hs = std::round(box_h * 16.f / 17.f);
-        hatted.push_back({h, lx + S(4), ly - std::round(hs * 7.f / 16.f), hs});
+      if (hat) {
+        if (has_crown) hatted.push_back({hat, lx + label_w - std::round(hs * 17.f / 16.f) - hs, ly - std::round(hs * 6.f / 16.f), hs});
+        else hatted.push_back({hat, lx + S(5) + sz.w, ly - std::round(hs * 6.f / 16.f), hs});
       }
     }
     batch.flush(ren);
@@ -2981,6 +3058,38 @@ struct App::Impl {
 
   // side: draw as the docked sidebar; dy: push the regular chat down (it slides
   // out below the bottom bar while the sidebar opens, and back in when it closes)
+  // the floating chat, faded by room_chat_k: drawn straight when fully shown,
+  // through a texture while fading (one alpha for the whole thing, like CSS opacity)
+  void draw_chat_faded(double now, float dy) {
+    if (room_chat_k <= 0.001f) return;
+    if (room_chat_k >= 0.999f) return draw_chat(now, false, dy);
+    // the main view may be drawn through a viewport (chat sidebar): match it
+    SDL_Rect vp{};
+    SDL_GetRenderViewport(ren, &vp);
+    if (vp.w <= 0 || vp.h <= 0) return draw_chat(now, false, dy);
+    if (!chat_fade_tex || chat_fade_w != vp.w || chat_fade_h != vp.h) {
+      if (chat_fade_tex) SDL_DestroyTexture(chat_fade_tex);
+      chat_fade_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, vp.w, vp.h);
+      chat_fade_w = vp.w, chat_fade_h = vp.h;
+      if (!chat_fade_tex) return draw_chat(now, false, dy);
+      // drawing onto transparent pixels leaves premultiplied colour behind
+      SDL_SetTextureBlendMode(chat_fade_tex, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+    }
+    batch.flush(ren);
+    SDL_Texture* prev = SDL_GetRenderTarget(ren);
+    SDL_SetRenderTarget(ren, chat_fade_tex);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
+    SDL_RenderClear(ren);
+    draw_chat(now, false, dy);
+    batch.flush(ren);
+    SDL_SetRenderTarget(ren, prev);
+    const float k = room_chat_k;
+    SDL_SetTextureColorModFloat(chat_fade_tex, k, k, k);  // premultiplied: scale colour with alpha
+    SDL_SetTextureAlphaModFloat(chat_fade_tex, k);
+    const SDL_FRect dst{0, 0, float(vp.w), float(vp.h)};  // viewport coordinates
+    SDL_RenderTexture(ren, chat_fade_tex, nullptr, &dst);
+  }
+
   void draw_chat(double now, bool side, float dy = 0) {
     Text::NoShadow no_auto(text);  // chat draws the site's own #888 / #aaa shadow
     const float bar_h = S(40);
@@ -3299,7 +3408,9 @@ struct App::Impl {
     batch.rect(0, y, float(W), bar_h, room_color2());  // like the site: solid color2
     batch.flush(ren);
     float x = S(8);
-    const float bh = S(26), by = y + (bar_h - bh) / 2;
+    // contents sit a little above center: clear of the note quota bar along the bottom edge
+    const float lift = S(2);
+    const float bh = S(26), by = y + (bar_h - bh) / 2 - lift;
     auto btn = [&](std::string_view label, bool enabled = true, bool active = false, const char* id = nullptr,
                    const SiteImg* ic = nullptr) {
       const float w = button_w(label, ic);
@@ -3368,7 +3479,12 @@ struct App::Impl {
            room_list_open ? SDL_FLIP_VERTICAL : SDL_FLIP_NONE);
     }
     {
-      const Rgba tc = luminance(rc) > 0.6f ? kBlack : kWhite;
+      const bool light_btn = luminance(rc) > 0.6f;
+      Rgba tc = light_btn ? kBlack : kWhite;
+      // like the site's #room .info.not-visible: hidden rooms in light blue (#8cf),
+      // a darker blue where the room's color makes the button light
+      if (client.online() && !client.channel().settings.visible)
+        tc = light_btn ? Rgba{0x1f, 0x6f, 0xb8, 255} : Rgba{0x88, 0xcc, 0xff, 255};
       const auto ts = text.measure(Font::Bold, rlabel);
       const SDL_Rect rc_clip{int(rr.x), int(rr.y), int(rr.w - (img_arrow ? S(26) : S(4))), int(rr.h)};
       SDL_SetRenderClipRect(ren, &rc_clip);
@@ -3421,7 +3537,7 @@ struct App::Impl {
         for (int c = 0; c < 25; c++) i = utf8_next(sn, i);
         sn = sn.substr(0, i) + "…";
       }
-      items.push_back({(icon("sound-select") ? "" : "♪ ") + sn + (audio.loading() ? " (loading)" : "") + "  ▴", true,
+      items.push_back({sn + (audio.loading() ? " (loading)" : "") + "  ▴", true,
                        sound_list_open, "sound-btn",
                        [this](float bx) {
                          sound_list_open = !sound_list_open;
@@ -3487,7 +3603,7 @@ struct App::Impl {
     }
     if (show_vol) {
       const float vx = right - volume_control_w(track_w);
-      volume_control(vx, y + bar_h / 2, track_w, Base, 1);
+      volume_control(vx, y + bar_h / 2 - lift, track_w, Base, 1);
     }
 
     // note quota: the site's 3 px strip along the bottom edge. Yellow is what
@@ -3655,6 +3771,110 @@ struct App::Impl {
     if (opt.persist) cfg.save();
   }
 
+  // ---- SoundFont drag and drop ----
+  // Desktop: the file is used where it is. Browser: it's copied into /user (IndexedDB,
+  // mounted by shell.html), so it's listed and remembered next time.
+  static constexpr const char* kUserSfDir = "/user/soundfonts";
+  bool drag_over = false;
+  double drag_seen = 0;
+  float drag_k = 0;
+  std::vector<std::string> dropped_files;
+  std::string drop_queued, drop_pending;  // to load (after the notice shows), loading
+  uint64_t drop_queue_frame = 0;
+  static std::string sf_label(const std::string& path) {
+    std::string n = std::filesystem::path(path).filename().string();
+    if (n.size() > 4 && (n.ends_with(".sf2") || n.ends_with(".SF2"))) n.resize(n.size() - 4);
+    return n;
+  }
+  static bool is_sf2_file(const std::string& path) {  // RIFF....sfbk
+    std::ifstream f(path, std::ios::binary);
+    char h[12] = {};
+    return f.read(h, 12) && std::memcmp(h, "RIFF", 4) == 0 && std::memcmp(h + 8, "sfbk", 4) == 0;
+  }
+  void process_drops() {
+    if (kWeb && drag_over && Clock::ms() - drag_seen > 350) drag_over = false;  // browsers send no "left"
+    if (!drop_queued.empty() && frames >= drop_queue_frame) {
+      drop_pending = drop_queued;
+      drop_queued.clear();
+      select_sound(drop_pending, 0, 0, false);
+    }
+    if (dropped_files.empty()) return;
+    std::vector<std::string> files;
+    files.swap(dropped_files);
+    std::string use, bad;
+    int added = 0;
+    for (auto& f : files) {
+      const std::string name = std::filesystem::path(f).filename().string();
+      if (!is_sf2_file(f)) {
+        bad = name;
+        continue;
+      }
+      std::string path = f;
+#ifdef __EMSCRIPTEN__
+      std::error_code ec;
+      std::filesystem::create_directories(kUserSfDir, ec);
+      const std::string dst = std::string(kUserSfDir) + "/" + name;
+      if (std::filesystem::copy_file(f, dst, std::filesystem::copy_options::overwrite_existing, ec)) path = dst;
+      std::filesystem::remove(f, ec);
+#endif
+      use = path;
+      added++;
+    }
+    if (added) {
+#ifdef __EMSCRIPTEN__
+      web_fs_sync();
+#endif
+      sf_files = AudioOut::find_soundfonts();
+      drop_queued = use;
+      drop_queue_frame = frames + 2;  // let "Loading…" draw first (the browser build loads on this thread)
+      std::string body = "Loading " + sf_label(use) + "…";
+      if (added > 1) body = "Added " + std::to_string(added) + " SoundFonts. " + body;
+      notify("SoundFont", body, 120000, "sf-drop", "#sound-btn");
+    }
+    if (!bad.empty())
+      notify("Not a SoundFont", bad + " isn't a .sf2 file. Drop a SoundFont (.sf2) to play with it.", 6000,
+             added ? "sf-drop-bad" : "sf-drop", "#sound-btn");
+  }
+  void check_drop_load() {
+    if (drop_pending.empty() || audio.loading()) return;
+    if (audio.sound_path() == drop_pending)
+      notify("SoundFont", "Now playing " + sf_label(drop_pending) + (kWeb ? ". It's saved in this browser." : "."),
+             5000, "sf-drop", "#sound-btn");
+    else
+      notify("Couldn't load the SoundFont", audio.error().empty() ? sf_label(drop_pending) : audio.error(), 8000,
+             "sf-drop", "#sound-btn");
+    drop_pending.clear();
+  }
+  void remove_user_sf(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+#ifdef __EMSCRIPTEN__
+    web_fs_sync();
+#endif
+    if (audio.sound_path() == path) select_sound("", 0, 0, false);
+    sf_files = AudioOut::find_soundfonts();
+    notify("SoundFont", "Removed " + sf_label(path) + ".", 3000, "sf-drop", "#sound-btn");
+  }
+  void draw_drop_overlay() {
+    drag_k += ((drag_over ? 1.f : 0.f) - drag_k) * std::min(1.f, anim_dt * 14.f);
+    if (drag_k < 0.01f) return;
+    const float k = drag_k;
+    batch.rect(0, 0, float(W), float(H), Rgba{0, 0, 0, uint8_t(150 * k)});
+    const float m = S(14);
+    batch.outline({m, m, float(W) - 2 * m, float(H) - 2 * m}, std::max(2.f, S(2)), fade_in(acc(230), k));
+    const char* title = "Drop a SoundFont to play with it";
+    const char* sub = kWeb ? ".sf2 files are saved in this browser for next time" : ".sf2 files are opened from where they are";
+    const auto ts = text.measure(Font::Bold, title), ss = text.measure(Font::Small, sub);
+    const float cw = std::max(ts.w, ss.w) + S(48), ch = ts.h + ss.h + S(38);
+    FRect card{(float(W) - cw) / 2, (float(H) - ch) / 2 + (1 - k) * S(10), cw, ch};
+    batch.rrect(card, S(6), ui(Rgba{0x1c, 0x1c, 0x1c, uint8_t(245 * k)}));
+    batch.outline(card, std::max(1.f, S(1)), fade_in(acc(230), k));
+    batch.flush(ren);
+    text.draw(Font::Bold, title, card.x + (cw - ts.w) / 2, card.y + S(15), fade_in(ui(kWhite), k));
+    text.draw(Font::Small, sub, card.x + (cw - ss.w) / 2, card.y + S(15) + ts.h + S(8),
+              fade_in(ui(Rgba{0xaa, 0xaa, 0xaa, 255}), k));
+  }
+
   void draw_sound_list() {
     std::optional<Text::NoShadow> light_ns;
     if (prefs.light_theme) light_ns.emplace(text);  // no #444 smear under dark text
@@ -3687,10 +3907,12 @@ struct App::Impl {
       }
     }
     const float rh = S(26), bar_h = S(40), head_h = S(34);
-    const std::string hint = "Add .sf2 files to ~/.local/share/vibempp/soundfonts";
+    const std::string hint = kWeb ? "Drop .sf2 files on the page to add them"
+                                  : "Drop a .sf2 on the window, or add files to ~/.local/share/vibempp/soundfonts";
     const bool err = !audio.error().empty();
-    const float foot_h = S(22) + (err ? S(18) : 0);
     const float w = std::min(S(380), float(W) - S(16));
+    const int hint_wrap = int(w - S(20));
+    const float foot_h = text.measure(Font::Small, hint, hint_wrap).h + S(8) + (err ? S(18) : 0);
     const float list_full = float(rows.size()) * rh;
     const float h = std::min(float(H) - bar_h - S(60), head_h + list_full + foot_h + S(4));
     FRect box{std::clamp(sound_anchor_x, S(8), std::max(S(8), float(W) - w - S(8))),
@@ -3727,7 +3949,20 @@ struct App::Impl {
         if (r.current) text.draw(Font::Normal, "✓", row.x + row.w - S(22), row.y + (rh - th) / 2, {0x8f, 0xd0, 0xff, 255});
         text.draw(r.current ? Font::Bold : Font::Normal, r.label, tx, row.y + (rh - th) / 2,
                   r.kind == 2 && !r.current ? ui(Rgba{0xcc, 0xcc, 0xcc, 255}) : ui(kWhite));
-        if (in_view && clicked(row, Popup)) select_sound(r.path, r.bank, r.program, r.kind == 2);
+        // files dropped into the browser build can be removed again
+        const bool removable = kWeb && r.kind == 1 && r.path.starts_with(std::string(kUserSfDir) + "/");
+        bool removed = false;
+        if (removable && (hov || hk > 0)) {
+          const FRect xr{row.x + row.w - S(50), row.y, S(24), rh};
+          const bool xh = in_view && hit(xr, Popup);
+          text.draw(Font::Normal, "×", xr.x + (xr.w - text.measure(Font::Normal, "×").w) / 2, row.y + (rh - th) / 2,
+                    xh ? Rgba{0xff, 0x8a, 0x80, 255} : fade_in(ui(Rgba{0xaa, 0xaa, 0xaa, 255}), hk));
+          if (xh && clicked(xr, Popup)) {
+            remove_user_sf(r.path);
+            removed = true;
+          }
+        }
+        if (!removed && in_view && clicked(row, Popup)) select_sound(r.path, r.bank, r.program, r.kind == 2);
       }
       y += rh;
     }
@@ -3737,7 +3972,7 @@ struct App::Impl {
       text.draw(Font::Small, "Error: " + audio.error(), box.x + S(10), fy + S(2), {0xff, 0x8a, 0x80, 255});
       fy += S(18);
     }
-    text.draw(Font::Small, hint, box.x + S(10), fy + S(3), ui(Rgba{0x80, 0x80, 0x80, 255}));
+    text.draw(Font::Small, hint, box.x + S(10), fy + S(3), ui(Rgba{0x80, 0x80, 0x80, 255}), hint_wrap);
     if (in.pressed && !box.contains(in.mx, in.my) && !in.consumed) {
       close_popups();
       in.consumed = true;
@@ -4231,8 +4466,8 @@ struct App::Impl {
       const FRect& r = tabs[size_t(i)];
       const bool act = i == settings_tab, h = hit(r, ModalL);
       const Rgba bg = act ? panel : mix(ui(Rgba{0x08, 0x08, 0x08, 120}), ui(Rgba{0x40, 0x40, 0x42, 140}), hover_k(r, h, 8));
-      // every tab rounded and on one top line, so the sliding accent lines up with
-      // each tab it passes; the active one takes the panel's color and joins it
+      // every tab rounded and on one top line, so the sliding accent (under the
+      // labels) lines up with each tab it passes; the active one joins the panel
       batch.rrect({r.x, r.y, r.w, r.h + S(6)}, S(6), bg);  // bottom hidden under the panel
       if (clicked(r, ModalL) && !act) {
         settings_prev_tab = settings_tab;
@@ -4253,17 +4488,17 @@ struct App::Impl {
       // active tab is marked by its accent bar and brighter text
       const auto ts = text.measure(Font::Normal, kSettingsTabs[i]);
       ClipScope cs(ren, {int(r.x), int(r.y), int(r.w), int(r.h)});
-      text.draw(Font::Normal, kSettingsTabs[i], r.x + std::max(0.f, (r.w - ts.w) / 2), r.y + S(1) + (r.h - ts.h) / 2,
+      text.draw(Font::Normal, kSettingsTabs[i], r.x + std::max(0.f, (r.w - ts.w) / 2), r.y + (r.h - ts.h) / 2 - S(2),
                 act ? ui(kWhite) : dimtxt);
     }
-    // sliding accent along the top of the active tab
+    // sliding accent under the active tab's text
     const FRect& at = tabs[size_t(settings_tab)];
     tab_ind_x.target = at.x + S(6);
     tab_ind_w.target = at.w - S(12);
     if (tab_ind_w.pos == 0) tab_ind_x.pos = tab_ind_x.target, tab_ind_w.pos = tab_ind_w.target;
     tab_ind_x.step(anim_dt);
     tab_ind_w.step(anim_dt);
-    batch.rrect({tab_ind_x.pos, tab_y + S(2), tab_ind_w.pos, S(3)}, S(1.5f), accent);
+    batch.rrect({tab_ind_x.pos, tab_y + tab_h - S(6), tab_ind_w.pos, S(3)}, S(1.5f), accent);
     batch.flush(ren);
 
     // content: slides in from the side of the previous tab, and fades in
@@ -5227,7 +5462,9 @@ struct App::Impl {
     real_dt = anim_dt;
     if (prefs.reduce_motion) anim_dt = 1.f;  // every Smooth jumps straight to its target
     last_frame_ms = now;
+    process_drops();
     if (audio.is_open()) audio.update();
+    check_drop_load();
     if (spoiler_anim.size() > 512) spoiler_anim.clear();
     if (bounce_at.size() > 256)
       std::erase_if(bounce_at, [&](const auto& kv) { return now - kv.second > 1000; });
@@ -5321,6 +5558,12 @@ struct App::Impl {
     top_layer = modal != Modal::None                                             ? ModalL
                 : (room_list_open || sound_list_open || more_open || !menu_participant.empty()) ? Popup
                                                                                    : Base;
+    if (focus == &chat_input && !room_chat_on()) set_focus(nullptr);
+    {  // fade the chat out/in over 250 ms when the room turns chat off/on (site: fadeOut(#chat, 250))
+      const float want = room_chat_on() ? 1.f : 0.f;
+      const float step = prefs.reduce_motion ? 1.f : anim_dt / 0.25f;
+      room_chat_k = want > room_chat_k ? std::min(want, room_chat_k + step) : std::max(want, room_chat_k - step);
+    }
     chat_open_anim.target = focus == &chat_input ? 100.f : 0.f;
     chat_open_anim.step(anim_dt);
     bg_fade1.update(room_color_target(), now, prefs.reduce_motion);
@@ -5348,7 +5591,13 @@ struct App::Impl {
       if (chat_sidebar) sidebar_resize_handle();  // before chat, so the edge gets the click first
       SDL_Rect sc{0, 0, int(view_off), H};
       SDL_SetRenderClipRect(ren, &sc);
-      draw_chat(now, true);
+      if (room_chat_on()) draw_chat(now, true);
+      else {
+        const char* off = "Chat is off in this room";
+        const auto os = text.measure(Font::Normal, off);
+        text.draw(Font::Normal, off, std::max(S(12), (view_off - os.w) / 2), float(H) / 2 - os.h / 2,
+                  Rgba{0xaa, 0xaa, 0xaa, 255});
+      }
       SDL_SetRenderClipRect(ren, nullptr);
       if (chat_sidebar) {  // redraw the edge on top of the chat panel
         const bool hot = sidebar_drag || std::fabs(raw_mx - view_off) <= S(5);
@@ -5381,7 +5630,7 @@ struct App::Impl {
     {  // regular chat: slides down out of view as the sidebar opens, back up as it closes
       const float sbw = sidebar_width(float(full_W) * sidebar_frac);
       const float dock_k = std::clamp(view_off / std::max(1.f, sbw), 0.f, 1.f);
-      if (dock_k < 0.999f) draw_chat(now, false, dock_k * (float(H) - (py + wkh) + S(20)));
+      if (dock_k < 0.999f) draw_chat_faded(now, dock_k * (float(H) - (py + wkh) + S(20)));
     }
     if (!chat_open || docked) draw_cursors();
     draw_bottom_bar();
@@ -5392,6 +5641,7 @@ struct App::Impl {
     draw_participant_menu();
     draw_modal_faded();
     draw_stats();
+    draw_drop_overlay();
 
     // piano mouse playing: only when nothing above took the click
     if (in.pressed && !in.consumed && top_layer == Base) {

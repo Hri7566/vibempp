@@ -121,8 +121,9 @@ target_link_options(vibempp PRIVATE ${EM_PORTS}
   -sINITIAL_MEMORY=64MB
   -sSTACK_SIZE=4MB
   -sENVIRONMENT=web
-  -sEXPORTED_RUNTIME_METHODS=FS,ccall
+  -sEXPORTED_RUNTIME_METHODS=FS,ccall,addRunDependency,removeRunDependency
   -lwebsocket.js
+  -lidbfs.js
   "--preload-file=${FS}@/"
   "--shell-file=${CMAKE_BINARY_DIR}/shell.html")
 set_property(TARGET vibempp APPEND PROPERTY LINK_DEPENDS "${CMAKE_BINARY_DIR}/shell.html")

@@ -154,7 +154,8 @@ std::vector<std::string> AudioOut::find_soundfonts() {
     dirs.push_back(fs::path(home) / "Music");
   }
 #ifdef __EMSCRIPTEN__
-  dirs.push_back("/soundfonts");  // bundled with the page
+  dirs.push_back("/user/soundfonts");  // dropped on the page (IndexedDB)
+  dirs.push_back("/soundfonts");       // bundled with the page
 #endif
   dirs.push_back("/usr/share/soundfonts");
   dirs.push_back("/usr/share/sounds/sf2");
