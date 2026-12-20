@@ -1303,11 +1303,19 @@ struct App::Impl {
   float antibot_warning(float x, float y, float w, bool draw = true) {
     static constexpr const char* kTitle = "⚠  Antibot warning — read before connecting to MPP.net";
     static constexpr const char* kBody =
-        "MPP.net automatically bans accounts that connect from outside a web browser without staff permission "
-        "(a 24-hour ban for \"using bots outside of a browser without authorization\"). vibempp is not a browser "
-        "and does not get around this check. Unless MPP.net staff have given your account special permission to "
-        "use third-party clients, connecting with vibempp may get your account banned.\n"
-        "vibempp and its authors are not responsible for any ban you get by using it. Use it at your own risk.";
+        kWeb ? "MPP.net automatically bans accounts that connect without passing its browser check, unless staff "
+               "have given them permission (a 24-hour ban for \"using bots outside of a browser without "
+               "authorization\"). Running in a browser is not enough: only the official site's code answers that "
+               "check, and vibempp does not answer it or try to get around it, even here. It also connects from "
+               "this page's address instead of multiplayerpiano.net. To MPP.net it looks like a bot client, the "
+               "same as vibempp's desktop app. Unless MPP.net staff have given your account special permission to "
+               "use third-party clients, connecting with vibempp may get your account banned.\n"
+               "vibempp and its authors are not responsible for any ban you get by using it. Use it at your own risk."
+             : "MPP.net automatically bans accounts that connect from outside a web browser without staff permission "
+               "(a 24-hour ban for \"using bots outside of a browser without authorization\"). vibempp is not a browser "
+               "and does not get around this check. Unless MPP.net staff have given your account special permission to "
+               "use third-party clients, connecting with vibempp may get your account banned.\n"
+               "vibempp and its authors are not responsible for any ban you get by using it. Use it at your own risk.";
     const float pad = S(10), tw = w - 2 * pad;
     const float th = text.measure(Font::Bold, kTitle, int(tw)).h, bh = text.measure(Font::Small, kBody, int(tw)).h;
     const float h = pad + th + S(6) + bh + pad;
