@@ -212,12 +212,22 @@ bool Text::covered(uint32_t cp) const {
 void Text::add_font_file(const std::string& path) {
   if (path.find("Emoji") != std::string::npos) {
     if (emoji_font_) return;
+    emoji_font_ = TTF_OpenFont(path.c_str(), 109);  // bitmap strike size
+    if (!emoji_font_) {
+      SDL_Log("vibempp: not a usable font, ignored: %s (%s)", path.c_str(), SDL_GetError());
+      return;
+    }
     emoji_path_ = path;
-    emoji_font_ = TTF_OpenFont(emoji_path_.c_str(), 109);  // bitmap strike size
   } else {
     for (auto& f : fallback_paths_)
       if (f.path == path) return;
     const FallbackFace face{path, 0};
+    if (TTF_Font* probe = open_face(face, 12)) {  // only fonts that open are added
+      TTF_CloseFont(probe);
+    } else {
+      SDL_Log("vibempp: not a usable font, ignored: %s (%s)", path.c_str(), SDL_GetError());
+      return;
+    }
     fallback_paths_.push_back(face);
     for (int k = 0; k < int(Font::Count); k++) {
       if (!fonts_[k]) continue;

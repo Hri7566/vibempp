@@ -56,10 +56,19 @@
     onRuntimeInitialized() {
       Module.canvas.focus();
       FS.mkdirTree("/fonts");
+      // Only real font files are installed: some hosts answer a missing file with
+      // their HTML page (and a 200), which must not be handed to the font code.
+      const isFont = (b) => {
+        const h = new Uint8Array(b, 0, Math.min(4, b.byteLength));
+        const tag = String.fromCharCode(...h);
+        return b.byteLength > 1024 &&
+          ((h[0] === 0 && h[1] === 1 && h[2] === 0 && h[3] === 0) || ["OTTO", "true", "ttcf"].includes(tag));
+      };
       for (const name of lazyFonts) {
         fetch("fonts/" + name)
-          .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(r.status)))
+          .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject("HTTP " + r.status)))
           .then((b) => {
+            if (!isFont(b)) throw "the server sent something that isn't a font (an error page?) for fonts/" + name;
             FS.writeFile("/fonts/" + name, new Uint8Array(b));
             Module.ccall("vibempp_font_ready", null, ["string"], ["/fonts/" + name]);
           })
