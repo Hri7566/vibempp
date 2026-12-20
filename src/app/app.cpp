@@ -395,6 +395,7 @@ struct App::Impl {
   double quota_anim_t = 0;
   int vol_drag = 0;              // which volume control is being dragged (0 = none)
   bool title_alert = false;                          // window title shows a mention/reply alert
+  std::string title_alert_text, title_shown;         // the alert's text; what the title is now
   bool want_hand = false;                            // pointer cursor this frame (hovering a link)
   SDL_Cursor* cursor_hand = nullptr;
   SDL_Cursor* cursor_arrow = nullptr;
@@ -897,7 +898,7 @@ struct App::Impl {
     // window for its WebGL renderer, and undoing fill-document then throws in SDL 3.4
     wflags |= SDL_WINDOW_FILL_DOCUMENT | SDL_WINDOW_OPENGL;
 #endif
-    win = SDL_CreateWindow("vibempp", opt.width, opt.height, wflags);
+    win = SDL_CreateWindow(kSiteTitle, opt.width, opt.height, wflags);
     if (!win) {
       SDL_Log("SDL_CreateWindow: %s", SDL_GetError());
       return false;
@@ -912,6 +913,7 @@ struct App::Impl {
     }
     SDL_SetRenderVSync(ren, opt.vsync ? 1 : 0);
     load_site_images();
+    set_window_icon();
     load_icons();
     load_hats();
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
@@ -1557,10 +1559,7 @@ struct App::Impl {
         break;
       case SDL_EVENT_MOUSE_WHEEL: in.wheel += e.wheel.y; break;
       case SDL_EVENT_WINDOW_FOCUS_GAINED:
-        if (title_alert) {
-          SDL_SetWindowTitle(win, "vibempp");
-          title_alert = false;
-        }
+        title_alert = false;  // like the site: coming back clears the alert
         break;
       case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
       case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
@@ -5469,9 +5468,8 @@ struct App::Impl {
       fps_frames0 = frames;
       msgs0 = client.stats().msgs;
       notes0 = client.stats().notes_in;
-      std::string title = "vibempp — " + (client.online() ? client.channel().id : std::string("offline"));
-      SDL_SetWindowTitle(win, title.c_str());
     }
+    update_title();
   }
 
   bool suppress_own_synth_ = false;
@@ -5508,9 +5506,36 @@ struct App::Impl {
     if (!mentioned && !replied) return;
     if (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) return;
     if (!prefs.flash_mention) return;
-    SDL_SetWindowTitle(win, mentioned ? "You were mentioned! — vibempp" : "You have received a reply! — vibempp");
-    SDL_FlashWindow(win, SDL_FLASH_BRIEFLY);
+    title_alert_text = mentioned ? "You were mentioned!" : "You have received a reply!";
     title_alert = true;
+    update_title();
+    SDL_FlashWindow(win, SDL_FLASH_BRIEFLY);
+  }
+
+  // The site's tab titles (index.html, connection.ts, chat.ts): its page title
+  // until connected, then "Piano (N)" for N people in the room ("Multiplayer
+  // Piano" with nobody), and a mention/reply alert until the window is focused.
+  static constexpr const char* kSiteTitle = "Multiplayer Piano - interactive piano!";
+  bool title_was_online = false;
+  void update_title() {
+    std::string t;
+    if (client.online()) title_was_online = true;
+    if (title_alert) t = title_alert_text;
+    else if (client.online()) {
+      const size_t n = client.participants().size();
+      t = n ? "Piano (" + std::to_string(n) + ")" : std::string("Multiplayer Piano");
+    } else t = title_was_online ? "Multiplayer Piano" : kSiteTitle;
+    if (t == title_shown) return;
+    title_shown = std::move(t);
+    SDL_SetWindowTitle(win, title_shown.c_str());
+  }
+  // window icon: the site's 512-piano.png (also the browser build's favicon)
+  void set_window_icon() {
+    if (site_dir.empty()) return;
+    if (SDL_Surface* s = SDL_LoadPNG((site_dir + "/512-piano.png").c_str())) {
+      SDL_SetWindowIcon(win, s);
+      SDL_DestroySurface(s);
+    }
   }
 
   // ------------------------------------------------------------------ report
