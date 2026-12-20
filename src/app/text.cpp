@@ -491,10 +491,13 @@ void Text::layout_rich(const std::vector<RichSpan>& spans, int wrap, Entry& e) {
     bool newline;
     int span;
     float w;
+    int spacer = 0;  // 1: space before a padded span, 2: after it
   };
   std::vector<Tok> toks;
   for (int si = 0; si < int(spans.size()); si++) {
     const std::string_view s = spans[size_t(si)].text;
+    const float pad = spans[size_t(si)].pad;
+    if (pad > 0) toks.push_back({{}, 0, false, si, pad, 1});
     TTF_Font* font = fonts_[int(spans[size_t(si)].font)];
     if (!font) font = fonts_[int(Font::Normal)];
     size_t i = 0, start = 0;
@@ -536,6 +539,7 @@ void Text::layout_rich(const std::vector<RichSpan>& spans, int wrap, Entry& e) {
       }
     }
     flush(s.size());
+    if (pad > 0) toks.push_back({{}, 0, false, si, pad, 2});
   }
 
   float x = 0, y = 0, maxw = 0;
@@ -567,6 +571,12 @@ void Text::layout_rich(const std::vector<RichSpan>& spans, int wrap, Entry& e) {
   for (const Tok& t : toks) {
     if (t.newline) {
       newline();
+      continue;
+    }
+    if (t.spacer) {  // padding: ends the current run; a leading one may wrap with its span
+      emit_run();
+      if (t.spacer == 1 && wrap > 0 && x > 0 && x + t.w > float(wrap)) newline();
+      x += t.w;
       continue;
     }
     if (wrap > 0 && x > 0 && x + t.w > float(wrap)) newline();
@@ -601,6 +611,7 @@ const std::vector<Text::Piece>& Text::rich(const std::vector<RichSpan>& spans, i
   for (const RichSpan& sp : spans) {
     const uint32_t n = uint32_t(sp.text.size());
     key_.push_back(char(sp.font));
+    key_.append(reinterpret_cast<const char*>(&sp.pad), sizeof sp.pad);
     key_.append(reinterpret_cast<const char*>(&n), sizeof n);
     key_.append(sp.text);
   }

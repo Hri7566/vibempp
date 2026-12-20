@@ -47,6 +47,7 @@ class Text {
   struct RichSpan {
     std::string_view text;
     Font font = Font::Normal;
+    float pad = 0;  // empty space kept before and after the span (px), e.g. around a mention pill
   };
   // Cached like plain text. The returned reference is valid until end_frame().
   const std::vector<Piece>& rich(const std::vector<RichSpan>& spans, int wrap, Size* size = nullptr);

@@ -2260,6 +2260,11 @@ struct App::Impl {
       float x, y, size;
     };
     std::vector<Hatted> hatted;  // hats: after the name (or beside the crown), like the hats script
+    struct Tagged {
+      const Participant* p;
+      float x, y;  // where the tag's text goes
+    };
+    std::vector<Tagged> tagged;  // like the site's .curtag: the tag badge before the name
     for (auto& up : ppl) {
       const Participant& p = *up;
       if (!show_own_cursor && p.id == client.own_id()) continue;
@@ -2308,16 +2313,32 @@ struct App::Impl {
       const SiteImg* hat = hat_of(p.id);
       const float hs = hat ? std::round(box_h * 16.f / 18.f) : 0.f;
       const float hat_w = hat && !has_crown ? hs - S(5) : 0.f;  // the hat replaces the right padding
-      const float label_w = sz.w + S(10) + gap + cs + hat_w;
+      // Tag: like the site's .curtag, a rounded badge in the tag's color at the
+      // label's start (1 px in, 4 px padding, 5 px before the name), nearly as
+      // tall as the label.
+      float tag_w = 0;
+      Text::Size tts{};
+      if (p.has_tag && !p.tag_text.empty()) {
+        tts = text.measure(Font::Small, p.tag_text);
+        tag_w = tts.w + S(8);
+      }
+      const float name_x = tag_w > 0 ? lx + S(2) + tag_w + S(5) : lx + S(5);
+      const float label_w = (name_x - lx) + sz.w + S(5) + gap + cs + hat_w;
       batch.rrect({lx, ly, label_w, box_h}, S(3), p.color);
-      labels.push_back({lx + S(5), ly + S(1), &p});
-      if (has_crown) crowned.push_back({lx + S(5) + sz.w + gap, ly - std::round(cs * 7.f / 16.f), cs});
+      if (tag_w > 0) {
+        const float th = box_h - S(2);
+        batch.rrect({lx + S(2), ly + S(1), tag_w, th}, std::min(S(5), th / 2), p.tag_color);
+        tagged.push_back({&p, lx + S(2) + S(4), ly + S(1) + (th - tts.h) / 2});
+      }
+      labels.push_back({name_x, ly + S(1), &p});
+      if (has_crown) crowned.push_back({name_x + sz.w + gap, ly - std::round(cs * 7.f / 16.f), cs});
       if (hat) {
         if (has_crown) hatted.push_back({hat, lx + label_w - std::round(hs * 17.f / 16.f) - hs, ly - std::round(hs * 6.f / 16.f), hs});
-        else hatted.push_back({hat, lx + S(5) + sz.w, ly - std::round(hs * 6.f / 16.f), hs});
+        else hatted.push_back({hat, name_x + sz.w, ly - std::round(hs * 6.f / 16.f), hs});
       }
     }
     batch.flush(ren);
+    for (auto& t : tagged) text.draw(Font::Small, t.p->tag_text, t.x, t.y, kWhite);
     for (auto& l : labels)
       text.draw(Font::Normal, l.p->name, l.x, l.y, kWhite);
     for (const auto& c : crowned) draw_crown(c.x, c.y, c.size / S(16));
@@ -2698,10 +2719,12 @@ struct App::Impl {
     for (size_t i = 0; i < spans.size(); i++) {
       const chatfmt::Span& sp = spans[i];
       std::string_view t = sp.text;
+      float pad = 0;
       if (sp.style & chatfmt::kMention) {
         if (const Participant* p = find_any(sp.ref)) {
           owned[i] = is_me(p->id) ? p->name : "@" + p->name;  // like the site: your own mention is a pill
           t = owned[i];
+          if (is_me(p->id)) pad = std::round(S(5));  // the pill's padding (3) + a gap (2), like the site's
         }
       }
       Font f = Font::Normal;
@@ -2709,7 +2732,7 @@ struct App::Impl {
       else if ((sp.style & chatfmt::kBold) && (sp.style & chatfmt::kItalic)) f = Font::BoldItalic;
       else if (sp.style & (chatfmt::kBold | chatfmt::kMention)) f = Font::Bold;
       else if (sp.style & chatfmt::kItalic) f = Font::Italic;
-      rs[i] = {t, f};
+      rs[i] = {t, f, pad};
     }
     Text::Size sz;
     const auto& pieces = text.rich(rs, wrap, &sz);
@@ -2797,7 +2820,8 @@ struct App::Impl {
         continue;
       }
       if (bg.a) {
-        batch.rrect({r.x - S(1), y + pc.y - S(0.5f), r.w + S(2), pc.h + S(1)}, S(3), alpha(bg));
+        const float px = (sp.style & chatfmt::kMention) ? S(3) : S(1);  // a mention pill has room set aside
+        batch.rrect({r.x - px, y + pc.y - S(0.5f), r.w + 2 * px, pc.h + S(1)}, S(3), alpha(bg));
         batch.flush(ren);
       }
       if (c.a) text.draw_piece(pc, x, y, alpha(c));
