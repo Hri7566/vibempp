@@ -1,5 +1,9 @@
 # vibempp
 
+> **⚠ Vibecoded.** This project was written almost entirely by an AI coding assistant (Claude),
+> directed and tested by a human. The code hasn't had a careful line-by-line human review. Expect
+> rough edges, and read the code before you trust it with anything important.
+
 A native C++23 client for [Multiplayer Piano](https://multiplayerpiano.net) (MPP.net).
 It speaks the MPP.net websocket protocol directly (no browser, no JS engine),
 renders with SDL3 (GPU-accelerated) and synthesizes its own piano sound.
