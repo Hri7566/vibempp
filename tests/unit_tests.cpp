@@ -11,6 +11,7 @@
 #include "audio/synth.h"
 #include "core/client.h"
 #include "app/chat_format.h"
+#include "app/drawboard.h"
 #include "app/line_edit.h"
 #include "audio/sf2.h"
 #include "core/note_quota.h"
@@ -894,4 +895,62 @@ TEST_CASE("challenge answers: mpp-server-dev2 basic, nothing else") {
   REQUIRE(MppClient::answer_challenge("", "Mozilla/5.0").empty());
   REQUIRE(out::hi("tok", "bot") == R"([{"m":"hi","token":"tok","code":"bot"}])");
   REQUIRE(out::hi("", "") == R"([{"m":"hi"}])");
+}
+
+TEST_CASE("drawboard: encode, decode and the board") {
+  using namespace mpp::drawboard;
+  Style st;
+  st.r = 0x12, st.g = 0x34, st.b = 0x56, st.alpha = 1, st.width = 3, st.life_ms = 5000, st.fade_ms = 3000;
+  Encoder enc;
+  enc.start_chain(st, 0.1f, 0.2f, 1000);
+  enc.continue_chain(0.3f, 0.4f, 7, 1000);
+  enc.continue_chain(0.5f, 0.6f, 8, 1050);  // merges into the same op 4
+  enc.line(st, 0, 0, 1, 1, 9, 1100);
+  enc.clear_shapes({7}, 1200);
+  const std::string bytes = enc.take();
+  CHECK(enc.empty());
+  CHECK(base64_decode(base64_encode(bytes)) == bytes);
+
+  std::vector<Op> ops;
+  REQUIRE(decode(bytes, ops));
+  REQUIRE(ops.size() == 4);
+  CHECK(ops[0].type == 3);
+  CHECK(ops[0].shape.style.r == 0x12);
+  CHECK(ops[0].shape.style.width == 3);
+  CHECK(ops[1].type == 4);
+  CHECK(ops[1].chain.size() == 2);
+  CHECK(ops[2].type == 2);
+  CHECK(ops[2].delay == 100);  // cumulative: 0, 0, 100, 200
+  CHECK(ops[3].type == 1);
+  CHECK(ops[3].delay == 200);
+
+  Board b;
+  for (const auto& op : ops) b.apply(op, "someone", false, 0);
+  // the chain drew two lines (uuids 7, 8), then a line (9); op 1 removed 7
+  REQUIRE(b.shapes().size() == 2);
+  CHECK(b.shapes()[0].uuid == 8);
+  CHECK(b.shapes()[0].pts[0] == Catch::Approx(0.3f).margin(1e-4));
+  CHECK(b.shapes()[1].uuid == 9);
+  // erasing touches only what passes within the radius
+  auto gone = b.erase(0.9f, 0.9f, 0.01f);  // on the diagonal (9) only
+  REQUIRE(gone.size() == 1);
+  CHECK(gone[0] == 9);
+  gone = b.erase(0.4f, 0.5f, 0.01f);  // on the chain's second line (8)
+  REQUIRE(gone.size() == 1);
+  CHECK(gone[0] == 8);
+  CHECK(b.shapes().empty());
+
+  // fading: alive, fading, gone
+  Shape s;
+  s.style.life_ms = 100, s.style.fade_ms = 100;
+  CHECK(s.alpha_at(50) == 1.f);
+  CHECK(s.alpha_at(150) == Catch::Approx(0.5f));
+  CHECK(s.alpha_at(250) < 0);
+
+  // malformed and unknown ops are dropped whole
+  CHECK_FALSE(decode(std::string("\x01\x02", 2), ops));
+  CHECK_FALSE(decode(std::string("\x01\x63", 2), ops));
+  // a payload ending before the delays still decodes (delays default to 0)
+  CHECK(decode(std::string("\x01\x00", 2), ops));
+  CHECK(ops.size() == 1);
 }

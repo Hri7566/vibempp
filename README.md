@@ -76,6 +76,12 @@ renders with SDL3 (GPU-accelerated) and synthesizes its own piano sound.
   (`+custom`, `hat_query` / `hat_query_reply` / `hat_change`; queries paced to 10/s for the server's custom
   quota). Hats show on name badges, cursors and chat; pick yours in Settings → Hats. Names come from
   `hats.yml` and images from `assets/` of a local checkout (`~/source/repos/hats`, or config `hats_dir`).
+- **Drawings** (off by default; Settings → Misc → "Show and make drawings"): the "Multiplayer Piano
+  Optimizations [Drawing]" userscript's `custom` protocol (`data.drawboard`, base64). Shows the lines,
+  chains, triangles, ellipses, text and polygons others draw, fading out like the script. Shift+drag draws
+  in your color, Ctrl+drag erases your own and others' shapes (like the script), sent in batches every
+  200 ms. "Hide drawings" in someone's participant menu hides theirs; "Hide all bots" hides bots'. Not
+  supported: the binary `custom` variant; text uses Noto (serif and cursive fall back to sans/italic).
   Choosing "None" can't take a hat back off other script users' screens (the script has no "no hat").
 - **Button icons**: "Show button icons" (Settings → Appearance, off by default) puts the mpp-icons pixel
   icons in the bottom bar and its "⋯" menu, loaded from `~/Documents/mpp-icons` (or config `icons_dir`).
@@ -189,6 +195,7 @@ mpp-server), use `--url ws://host:port --origin ''`.
 | Enter / Esc | open chat and send / close |
 | F3 | performance overlay |
 | Tab | dock / undock chat in the sidebar (in a text box: complete an @mention, or leave the box) |
+| Shift+drag / Ctrl+drag | draw / erase (with Drawings on) |
 | F11 / Alt+Enter | fullscreen (desktop; also in Settings → Appearance) |
 | Ctrl + = / − / 0 | UI scale up / down / reset (also a slider in Settings → Appearance) |
 | click a name | mute notes/chat, DM, copy ID, staff actions (yours: name & color) |

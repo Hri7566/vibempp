@@ -640,14 +640,16 @@ const std::vector<Text::Piece>& Text::rich(const std::vector<RichSpan>& spans, i
   return it->second.pieces;
 }
 
-// The automatic shadow for text of color c.
-// like the site's `text-shadow: #444 1px 1px`, whatever the text color
-static Rgba shadow_for(Rgba c) { return {0x44, 0x44, 0x44, c.a}; }
+// The automatic shadow for text of color c: by default like the site's
+// `text-shadow: #444 1px 1px`, whatever the text color.
+static Rgba shadow_for(Rgba c, Rgba rgb, float k) {
+  return {rgb.r, rgb.g, rgb.b, uint8_t(std::clamp(float(c.a) * k, 0.f, 255.f))};
+}
 
 void Text::draw_piece(const Piece& p, float x, float y, Rgba c, bool shadow) {
-  if (auto_shadow && !shadow && p.text && c.a > 0) {
+  if (auto_shadow && shadow_k > 0 && !shadow && p.text && c.a > 0) {
     const float o = std::max(1.f, std::round(scale_));
-    const Rgba sc = shadow_for(c);
+    const Rgba sc = shadow_for(c, shadow_rgb, shadow_k);
     TTF_SetTextColor(p.text, sc.r, sc.g, sc.b, sc.a);
     TTF_DrawRendererText(p.text, std::round(x + p.x + o), std::round(y + p.y + o));
   }
@@ -719,12 +721,30 @@ Text::Size Text::measure(Font f, std::string_view s, int wrap) {
   return get(f, s, wrap).size;
 }
 
+float Text::px_size(Font f) const { return kPt[int(f)] * scale_ * 96.f / 72.f; }
+
+SDL_Texture* Text::render_texture(Font f, std::string_view s, int* w, int* h) {
+  TTF_Font* font = fonts_[int(f)] ? fonts_[int(f)] : fonts_[int(Font::Normal)];
+  if (!font || s.empty()) return nullptr;
+  ensure_coverage(s);
+  SDL_Surface* surf = TTF_RenderText_Blended(font, s.data(), s.size(), SDL_Color{255, 255, 255, 255});
+  if (!surf) return nullptr;
+  SDL_Texture* t = SDL_CreateTextureFromSurface(ren_, surf);
+  if (t) {
+    *w = surf->w;
+    *h = surf->h;
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+  }
+  SDL_DestroySurface(surf);
+  return t;
+}
+
 Text::Size Text::draw(Font f, std::string_view s, float x, float y, Rgba c, int wrap, bool shadow) {
   if (s.empty()) return {0, line_h_[int(f)]};
-  if (auto_shadow && !shadow && c.a > 0) {
+  if (auto_shadow && shadow_k > 0 && !shadow && c.a > 0) {
     const float o = std::max(1.f, std::round(scale_));
     auto_shadow = false;
-    draw(f, s, x + o, y + o, shadow_for(c), wrap, true);
+    draw(f, s, x + o, y + o, shadow_for(c, shadow_rgb, shadow_k), wrap, true);
     auto_shadow = true;
   }
   Entry& e = get(f, s, wrap);

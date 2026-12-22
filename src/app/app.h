@@ -54,6 +54,7 @@ class App : public MppClient::Listener {
   void on_token(const std::string& token) override;
   void on_custom(const std::string& from, const std::string& data_json) override;
   void on_channel() override;
+  void on_participant_left(const Participant& p) override;
 
  private:
   struct Impl;

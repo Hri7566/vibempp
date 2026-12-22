@@ -24,12 +24,14 @@
 #include <map>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <queue>
 #include <random>
 #include <set>
 #include <sstream>
 
 #include "app/chat_format.h"
+#include "app/drawboard.h"
 #include "app/line_edit.h"
 #include "app/oauth_local.h"
 
@@ -409,7 +411,9 @@ struct App::Impl {
   // Like the site, every chat line gets the same shadow (#888, #aaa while
   // chatting); kept partly transparent so bright text doesn't look doubled.
   Rgba chat_shadow_for(Rgba) const {
-    return focus == &chat_input ? Rgba{0xaa, 0xaa, 0xaa, 130} : Rgba{0x88, 0x88, 0x88, 130};
+    const uint8_t a = uint8_t(130 * text_shadow_k());
+    if (prefs.text_shadow == 2) return {0, 0, 0, 160};
+    return focus == &chat_input ? Rgba{0xaa, 0xaa, 0xaa, a} : Rgba{0x88, 0x88, 0x88, a};
   }
   double focus_t = -1e9;  // when the focused field got focus (outline fade)  // chat text-shadow color (set per frame)
   // generic prompt / confirm dialog (like the site's prompt() and confirm())
@@ -470,6 +474,27 @@ struct App::Impl {
   std::string my_hat;
   std::string hat_hovered;  // the Hats tab: the tile under the mouse last frame (previewed)
   double hat_budget = 10, hat_budget_t = 0;
+  // Drawings: the "Multiplayer Piano Optimizations [Drawing]" userscript's
+  // shapes (Settings → Misc, off by default). Shift+drag draws, Ctrl+drag erases.
+  drawboard::Board board;
+  drawboard::Encoder draw_out;
+  struct PendingDrawOp {
+    double at;
+    drawboard::Op op;
+    std::string owner;
+    bool bot;
+  };
+  std::vector<PendingDrawOp> draw_pending;  // received ops waiting for their delay
+  std::set<std::string> drawing_mutes;      // user ids whose drawings are hidden
+  bool draw_active = false, draw_chain_started = false;
+  float draw_lx = 0, draw_ly = 0;  // last point (0..1)
+  double draw_move_t = 0, draw_flush_t = 0;
+  struct DrawText {
+    SDL_Texture* tex = nullptr;
+    int w = 0, h = 0;
+    float px = 0;  // the font size it was rendered at
+  };
+  std::unordered_map<uint32_t, DrawText> draw_text_cache;
   // Client settings (the site's Client Settings, plus a few of our own).
   struct Prefs {
     bool chat_timestamps = false, chat_ids = false, chat_no_colors = false, chat_hide = false;
@@ -482,11 +507,13 @@ struct App::Impl {
     bool dark_bg = false, hide_cursors = false, hide_bots = false, own_cursor = false, snowflakes = false;
     bool smooth_cursors = true, reduce_motion = false, vsync = true;
     int fps_cap = 0;  // 0 = unlimited
+    int text_shadow = 0;  // 0 site, 1 soft, 2 dark, 3 off
     bool light_theme = false;
     bool midi_out_own = true;  // site default: "Output own notes to MIDI"
     bool rejoin_room = false;  // launch into the last room instead of the lobby
     bool cursor_shift_only = false;  // send cursor moves only while Shift is held
     bool fullscreen = false;         // desktop only (F11); the browser has its own
+    bool drawings = false;           // the drawing userscript's shapes (off unless turned on)
     float ui_scale = 1.f;            // times the display's own scale (Settings → Appearance)
   } prefs;
   static constexpr float kUiScaleMin = 0.6f, kUiScaleMax = 2.f;
@@ -512,7 +539,7 @@ struct App::Impl {
             {"vsync", &prefs.vsync},                     {"light_theme", &prefs.light_theme},
             {"midi_out_own", &prefs.midi_out_own},
             {"rejoin_room", &prefs.rejoin_room},
-            {"cursor_shift_only", &prefs.cursor_shift_only},
+            {"cursor_shift_only", &prefs.cursor_shift_only}, {"drawings", &prefs.drawings},
             {"fullscreen", &prefs.fullscreen}};
   }
   void load_prefs() {
@@ -529,6 +556,7 @@ struct App::Impl {
     }
     if (!opt.vsync) prefs.vsync = false;  // --no-vsync wins
     prefs.fps_cap = std::clamp(std::atoi(cfg.get("pref_fps_cap", "0").c_str()), 0, 1000);
+    prefs.text_shadow = std::clamp(std::atoi(cfg.get("pref_text_shadow", "0").c_str()), 0, 3);
     prefs.ui_scale = std::clamp(cfg.get_float("pref_ui_scale", 1.f), kUiScaleMin, kUiScaleMax);
     if (text.ready()) apply_scale();  // fonts made before the prefs were read
     if (Rgba c; parse_hex_color(cfg.get("pref_ui_color"), c)) ui_accent = c;
@@ -537,6 +565,7 @@ struct App::Impl {
   void save_prefs() {
     for (auto& [k, v] : pref_bools()) cfg.set(std::string("pref_") + k, *v ? "1" : "0");
     cfg.set("pref_fps_cap", std::to_string(prefs.fps_cap));
+    cfg.set("pref_text_shadow", std::to_string(prefs.text_shadow));
     {
       char b[16];
       std::snprintf(b, sizeof b, "%.2f", prefs.ui_scale);
@@ -544,7 +573,17 @@ struct App::Impl {
     }
     cfg.set("pref_ui_color", to_hex(ui_accent));
   }
+  // Settings → Appearance → Text shadow: the UI's (#444 like the site) and chat's (#888 / #aaa)
+  float text_shadow_k() const {
+    static constexpr float k[] = {1.f, 0.45f, 1.f, 0.f};
+    return k[std::clamp(prefs.text_shadow, 0, 3)];
+  }
+  void apply_text_shadow() {
+    text.shadow_k = text_shadow_k();
+    text.shadow_rgb = prefs.text_shadow == 2 ? Rgba{0, 0, 0, 255} : Rgba{0x44, 0x44, 0x44, 255};
+  }
   void apply_prefs() {
+    apply_text_shadow();
     if (ren) SDL_SetRenderVSync(ren, prefs.vsync ? 1 : 0);
     // borderless fullscreen on the window's display (SDL's default "desktop" mode)
     if (win && !kWeb && bool(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN) != prefs.fullscreen)
@@ -2129,6 +2168,7 @@ struct App::Impl {
       if (valid_hat_id(id) && !hat_path(id).empty()) hat_list.push_back({id, name.empty() ? id : name});
     }
     my_hat = cfg.get("hat");
+    for (const auto& id : split_names(cfg.get("drawing_mutes"))) drawing_mutes.insert(id);
     if (!valid_hat_id(my_hat)) my_hat.clear();
   }
   // ids arrive from the network: letters, digits, _ and - only (no paths)
@@ -2168,6 +2208,82 @@ struct App::Impl {
     return it == part_hats.end() ? nullptr : hat_image(it->second);
   }
   bool hats_on() const { return !hat_list.empty(); }
+
+  // ---- join/leave fades: like the site, names and cursors fade in over 2 s
+  // when someone joins and fade out over 2 s when they leave. Not when you
+  // switch rooms (or reconnect): the room's people are just there. ----
+  static constexpr double kPartFadeMs = 2000;
+  std::unordered_map<std::string, double> joined_at;  // participant id -> when first seen
+  struct Ghost {                                      // someone who left, fading out
+    Participant p;
+    std::string hat;  // their hat id, if any
+    size_t index;     // where they were in the list
+    double left;
+  };
+  std::vector<Ghost> ghosts;
+  std::string fade_room;  // the room whose people are known (empty: none yet)
+  struct Shown {
+    const Participant* p;
+    float a;           // 0..1
+    const Ghost* ghost;  // set for those who left
+  };
+  void part_left(const Participant& p) {
+    joined_at.erase(p.id);
+    // a room switch or a disconnect: no fade
+    if (!client.online() || fade_room.empty() || client.channel().id != fade_room) {
+      ghosts.clear();
+      if (!client.online()) fade_room.clear();
+      return;
+    }
+    if (p.id == client.own_id()) return;
+    size_t idx = 0;
+    const auto& ppl = client.participants();
+    while (idx < ppl.size() && ppl[idx].get() != &p) idx++;
+    std::string hat;
+    if (auto it = part_hats.find(p.id); it != part_hats.end()) hat = it->second;
+    std::erase_if(ghosts, [&](const Ghost& g) { return g.p.id == p.id; });
+    ghosts.push_back({p, hat, idx, now_ms});
+  }
+  void part_channel() {
+    if (client.channel().id == fade_room) return;  // same room: an update
+    fade_room = client.channel().id;
+    ghosts.clear();
+    joined_at.clear();
+    for (auto& up : client.participants()) joined_at[up->id] = -1e9;  // already here
+  }
+  // Everyone to draw, in list order, with their fade; those leaving stay where they were.
+  std::vector<Shown> shown_participants() {
+    if (!client.online()) fade_room.clear();
+    const auto& ppl = client.participants();
+    std::erase_if(ghosts, [&](const Ghost& g) { return now_ms - g.left >= kPartFadeMs; });
+    std::vector<Shown> out;
+    out.reserve(ppl.size() + ghosts.size());
+    for (auto& up : ppl) {
+      const Participant& p = *up;
+      auto it = joined_at.find(p.id);
+      if (it == joined_at.end()) {
+        double t0 = now_ms;
+        // back while still fading out: fade in from there
+        if (auto g = std::find_if(ghosts.begin(), ghosts.end(), [&](const Ghost& g) { return g.p.id == p.id; });
+            g != ghosts.end()) {
+          t0 -= (1 - (now_ms - g->left) / kPartFadeMs) * kPartFadeMs;
+          ghosts.erase(g);
+        }
+        it = joined_at.emplace(p.id, fade_room.empty() ? -1e9 : t0).first;
+      }
+      const float a = float(std::clamp((now_ms - it->second) / kPartFadeMs, 0.0, 1.0));
+      out.push_back({&p, a, nullptr});
+    }
+    for (const Ghost& g : ghosts) {
+      const float a = float(std::clamp(1 - (now_ms - g.left) / kPartFadeMs, 0.0, 1.0));
+      out.insert(out.begin() + std::min(g.index, out.size()), Shown{&g.p, a, &g});
+    }
+    return out;
+  }
+  const SiteImg* hat_of(const Shown& s) const {
+    if (!s.ghost) return hat_of(s.p->id);
+    return s.ghost->hat.empty() || !hats_on() ? nullptr : hat_image(s.ghost->hat);
+  }
   void broadcast_hat() {
     if (!hats_on() || my_hat.empty() || !client.online()) return;
     // "m" like the script's queries (its receivers read data.m), "evtn" like its own sends
@@ -2179,6 +2295,265 @@ struct App::Impl {
     if (opt.persist) cfg.save();
     broadcast_hat();
   }
+  // ---- drawings ---------------------------------------------------------------
+  void on_drawboard(const std::string& from, const std::string& json) {
+    if (!prefs.drawings || from.empty() || is_me(from)) return;  // ours are drawn as we make them
+    simdjson::dom::parser jp;
+    simdjson::dom::object o;
+    std::string_view b64;
+    if (jp.parse(json).get(o) || o["drawboard"].get_string().get(b64)) return;
+    std::vector<drawboard::Op> ops;
+    if (!drawboard::decode(drawboard::base64_decode(b64), ops)) return;
+    const Participant* sender = find_any(from);
+    const std::string owner = sender ? sender->id : from;
+    const bool bot = sender && is_bot(*sender);
+    const double now = Clock::ms();
+    for (auto& op : ops) {
+      if (op.delay <= 0) board.apply(op, owner, bot, now);
+      else if (draw_pending.size() < 20000) draw_pending.push_back({now + op.delay, std::move(op), owner, bot});
+    }
+  }
+  bool drawing_muted(const std::string& owner) const {
+    if (drawing_mutes.empty()) return false;
+    if (drawing_mutes.count(owner)) return true;
+    const Participant* p = find_any(owner);
+    return p && (drawing_mutes.count(p->user_id) || drawing_mutes.count(p->id));
+  }
+  void set_drawing_muted(const Participant& p, bool muted) {
+    const std::string& key = p.user_id.empty() ? p.id : p.user_id;
+    if (muted) drawing_mutes.insert(key);
+    else {
+      drawing_mutes.erase(p.user_id);
+      drawing_mutes.erase(p.id);
+    }
+    std::string list;
+    for (const auto& id : drawing_mutes) list += (list.empty() ? "" : ",") + id;
+    cfg.set("drawing_mutes", list);
+    if (opt.persist) cfg.save();
+  }
+  void drawings_off() {
+    board.clear();
+    draw_pending.clear();
+    draw_out.take();
+    draw_active = false;
+    for (auto& [id, t] : draw_text_cache) SDL_DestroyTexture(t.tex);
+    draw_text_cache.clear();
+  }
+  void draw_tick(double now) {
+    if (!prefs.drawings) {
+      if (!board.shapes().empty() || !draw_pending.empty()) drawings_off();
+      return;
+    }
+    if (client.online()) client.subscribe_custom(true);
+    if (!draw_pending.empty()) {
+      std::stable_sort(draw_pending.begin(), draw_pending.end(), [](auto& a, auto& b) { return a.at < b.at; });
+      size_t n = 0;
+      for (; n < draw_pending.size() && draw_pending[n].at <= now; n++)
+        board.apply(draw_pending[n].op, draw_pending[n].owner, draw_pending[n].bot, now);
+      draw_pending.erase(draw_pending.begin(), draw_pending.begin() + long(n));
+    }
+    if (now - draw_flush_t >= 200) flush_drawing(now);  // like the script: batched every 200 ms
+    board.prune(now);
+    // textures of text that's gone
+    if (!draw_text_cache.empty() && frames % 30 == 0) {
+      std::unordered_set<uint32_t> live;
+      for (const auto& sh : board.shapes())
+        if (sh.kind == drawboard::Kind::Text) live.insert(sh.uuid);
+      std::erase_if(draw_text_cache, [&](auto& kv) {
+        if (live.count(kv.first)) return false;
+        SDL_DestroyTexture(kv.second.tex);
+        return true;
+      });
+    }
+  }
+  void flush_drawing(double now) {
+    draw_flush_t = now;
+    if (draw_out.empty()) return;
+    const std::string payload = draw_out.take();
+    if (client.online()) client.send_custom(R"({"drawboard":")" + drawboard::base64_encode(payload) + "\"}");
+  }
+  drawboard::Style my_draw_style() const {
+    drawboard::Style st;  // the script's defaults: your color, 3 px, 5 s then a 3 s fade
+    Rgba c{0, 0, 0, 255};
+    if (const Participant* me = client.own()) c = me->color;
+    st.r = c.r, st.g = c.g, st.b = c.b;
+    return st;
+  }
+  // Shift+drag draws, Ctrl+drag erases (like the script); runs before the
+  // widgets so the press doesn't also play the piano.
+  void drawing_input(double now) {
+    if (!prefs.drawings || !client.online()) {
+      draw_active = false;
+      return;
+    }
+    const SDL_Keymod mods = SDL_GetModState();
+    const bool shift = mods & SDL_KMOD_SHIFT, ctrl = mods & (SDL_KMOD_CTRL | SDL_KMOD_GUI);
+    const bool inside = in.mx >= 0 && in.my >= 0 && in.mx < float(W) && in.my < float(H);
+    const float x = std::clamp(in.mx / float(W), 0.f, 1.f), y = std::clamp(in.my / float(H), 0.f, 1.f);
+    if (in.pressed && !in.consumed && top_layer == Base && inside && (shift || ctrl) && !focus) {
+      in.consumed = true;  // the stroke owns this press
+      draw_active = true;
+      draw_chain_started = false;
+      draw_lx = x, draw_ly = y;
+      draw_move_t = 0;
+    }
+    if (!draw_active) return;
+    if (!in.held || in.released) {
+      draw_active = false;
+      flush_drawing(now);
+      return;
+    }
+    if (now - draw_move_t < 50 || (x == draw_lx && y == draw_ly)) return;  // the script's 50 ms throttle
+    draw_move_t = now;
+    if (shift) {
+      const drawboard::Style st = my_draw_style();
+      const uint32_t id = drawboard::new_uuid();
+      drawboard::Shape sh;
+      sh.kind = drawboard::Kind::Line;
+      sh.style = st;
+      sh.pts = {draw_lx, draw_ly, x, y};
+      sh.uuid = id;
+      sh.owner = client.own_id();
+      sh.t0 = now;
+      board.add(std::move(sh));
+      if (!draw_chain_started) {
+        draw_out.start_chain(st, draw_lx, draw_ly, now);
+        draw_chain_started = true;
+      }
+      draw_out.continue_chain(x, y, id, now);
+    } else if (ctrl) {
+      const float r = 3.f * 8.f / float(std::max(W, H));  // line width x erase factor, like the script
+      const auto gone = board.erase(x, y, r, [&](const drawboard::Shape& t, float px, float py, float rr) {
+        return text_hit(t, px, py, rr);
+      });
+      if (!gone.empty()) draw_out.clear_shapes(gone, now);
+    }
+    draw_lx = x, draw_ly = y;
+  }
+  // a drawn text's box on screen (the script's erase test: its rotated corners' bounds)
+  bool text_hit(const drawboard::Shape& t, float px, float py, float r) {
+    const DrawText* dt = draw_text_tex(t);
+    if (!dt || t.pts.size() < 2) return false;
+    const float sc = std::max(1.f, S(float(t.font_size))) / std::max(1.f, dt->px);
+    const float w = float(dt->w) * sc, h = float(dt->h) * sc;
+    const int align = t.options & 3;
+    const float lx = align == 1 ? -w : align == 2 ? -w / 2 : 0.f;
+    const float a = t.rotation * 2 * float(M_PI), ca = std::cos(a), sa = std::sin(a);
+    const float ox = t.pts[0] * float(W), oy = t.pts[1] * float(H);
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (float cx : {lx, lx + w})
+      for (float cy : {-h / 2, h / 2}) {
+        const float wx = ox + cx * ca - cy * sa, wy = oy + cx * sa + cy * ca;
+        x0 = std::min(x0, wx), x1 = std::max(x1, wx), y0 = std::min(y0, wy), y1 = std::max(y1, wy);
+      }
+    const float mx = px * float(W), my = py * float(H), rp = r * float(std::max(W, H));
+    const float nx = std::clamp(mx, x0, x1) - mx, ny = std::clamp(my, y0, y1) - my;
+    return nx * nx + ny * ny <= rp * rp;
+  }
+  const DrawText* draw_text_tex(const drawboard::Shape& t) {
+    auto it = draw_text_cache.find(t.uuid);
+    if (it != draw_text_cache.end()) return it->second.tex ? &it->second : nullptr;
+    const bool bold = t.options & 0x04, italic = t.options & 0x08;
+    const int family = (t.options >> 6) & 3;  // sans, serif, mono, cursive: Noto stands in for all but mono
+    Font f = family == 2 ? Font::Mono
+             : bold && italic ? Font::BoldItalic
+             : bold           ? Font::Bold
+             : italic || family == 3 ? Font::Italic
+                                     : Font::Normal;
+    DrawText dt;
+    std::string str = t.text.substr(0, 500);
+    dt.tex = text.render_texture(f, str, &dt.w, &dt.h);
+    dt.px = text.px_size(f);
+    return dt.tex ? &(draw_text_cache[t.uuid] = dt) : (draw_text_cache[t.uuid] = dt, nullptr);
+  }
+  void draw_drawings(double now) {
+    if (!prefs.drawings || board.shapes().empty()) return;
+    const float fw = float(W), fh = float(H);
+    auto thick_line = [&](float x1, float y1, float x2, float y2, float w, Rgba c) {
+      const float dx = x2 - x1, dy = y2 - y1, len = std::sqrt(dx * dx + dy * dy);
+      if (len < 0.01f) return;
+      const float nx = -dy / len * w / 2, ny = dx / len * w / 2;  // butt ends, like canvas
+      batch.tri(x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, c);
+      batch.tri(x1 + nx, y1 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, c);
+    };
+    for (const auto& sh : board.shapes()) {
+      const float k = sh.alpha_at(now);
+      if (k <= 0) continue;
+      if (prefs.hide_bots && sh.bot) continue;
+      if (drawing_muted(sh.owner)) continue;
+      const Rgba c{sh.style.r, sh.style.g, sh.style.b, uint8_t(std::clamp(sh.style.alpha * k, 0.f, 1.f) * 255.f)};
+      if (c.a == 0) continue;
+      const auto& p = sh.pts;
+      const float lw = std::max(1.f, S(float(sh.style.width)));
+      switch (sh.kind) {
+        case drawboard::Kind::Line:
+          if (p.size() >= 4) thick_line(p[0] * fw, p[1] * fh, p[2] * fw, p[3] * fh, lw, c);
+          break;
+        case drawboard::Kind::Triangle:
+          if (p.size() >= 6) batch.tri(p[0] * fw, p[1] * fh, p[2] * fw, p[3] * fh, p[4] * fw, p[5] * fh, c);
+          break;
+        case drawboard::Kind::Ellipse: {
+          if (p.size() < 4) break;
+          const float cx = p[0] * fw, cy = p[1] * fh, rx = p[2] * fw, ry = p[3] * fh;
+          const int seg = std::clamp(int((rx + ry) / 3), 16, 96);
+          for (int i = 0; i < seg; i++) {
+            const float a0 = 2 * float(M_PI) * i / seg, a1 = 2 * float(M_PI) * (i + 1) / seg;
+            const float x0 = cx + rx * std::cos(a0), y0 = cy + ry * std::sin(a0);
+            const float x1 = cx + rx * std::cos(a1), y1 = cy + ry * std::sin(a1);
+            if (sh.fill) batch.tri(cx, cy, x0, y0, x1, y1, c);
+            else thick_line(x0, y0, x1, y1, lw, c);
+          }
+          break;
+        }
+        case drawboard::Kind::Polygon: {
+          const size_t n = p.size() / 2;
+          if (n < 2) break;
+          if (sh.fill) {
+            for (size_t j = 1; j + 1 < n; j++)  // a fan, like the script's hit test
+              batch.tri(p[0] * fw, p[1] * fh, p[2 * j] * fw, p[2 * j + 1] * fh, p[2 * j + 2] * fw, p[2 * j + 3] * fh, c);
+          } else {
+            for (size_t j = 0; j < n; j++) {
+              const size_t q = (j + 1) % n;
+              thick_line(p[2 * j] * fw, p[2 * j + 1] * fh, p[2 * q] * fw, p[2 * q + 1] * fh, lw, c);
+            }
+          }
+          break;
+        }
+        case drawboard::Kind::Text: {
+          if (p.size() < 2) break;
+          const DrawText* dt = draw_text_tex(sh);
+          if (!dt) break;
+          batch.flush(ren);
+          const float sc = std::max(1.f, S(float(sh.font_size))) / std::max(1.f, dt->px);
+          const float w = float(dt->w) * sc, h = float(dt->h) * sc;
+          const int align = sh.options & 3;
+          const float lx = align == 1 ? -w : align == 2 ? -w / 2 : 0.f;  // left / right / center
+          const float ox = p[0] * fw, oy = p[1] * fh;
+          const double deg = double(sh.rotation) * 360.0;
+          const SDL_FRect dst{ox + lx, oy - h / 2, w, h};
+          const SDL_FPoint pivot{-lx, h / 2};
+          SDL_SetTextureColorMod(dt->tex, c.r, c.g, c.b);
+          SDL_SetTextureAlphaMod(dt->tex, c.a);
+          SDL_RenderTextureRotated(ren, dt->tex, nullptr, &dst, deg, &pivot, SDL_FLIP_NONE);
+          // underline / line-through, turned with the text
+          const float a = float(deg * M_PI / 180), ca = std::cos(a), sa = std::sin(a);
+          auto local = [&](float u, float v, float& X, float& Y) { X = ox + u * ca - v * sa, Y = oy + u * sa + v * ca; };
+          const float th = std::max(1.f, std::floor(S(float(sh.font_size)) / 12));
+          for (int deco = 0; deco < 2; deco++) {
+            if (!(sh.options & (deco ? 0x20 : 0x10))) continue;
+            const float v = deco ? 0.f : h / 2 - th;
+            float X1, Y1, X2, Y2;
+            local(lx, v, X1, Y1);
+            local(lx + w, v, X2, Y2);
+            thick_line(X1, Y1, X2, Y2, th, c);
+          }
+          break;
+        }
+      }
+    }
+    batch.flush(ren);
+  }
+
   // ask participants we don't know about, a few per second (custom has a byte quota)
   void hat_tick(double now) {
     if (!hats_on() || !client.online()) return;
@@ -2197,6 +2572,10 @@ struct App::Impl {
     }
   }
   void on_custom(const std::string& from, const std::string& json) {
+    if (json.find("\"drawboard\"") != std::string::npos) {  // the drawing script's
+      on_drawboard(from, json);
+      return;
+    }
     // "p" is the sender's participant id on MPP.net but its user _id on
     // mpp-server-dev2 (which also echoes our own sends back): hats are kept by
     // participant id. Replies go to `from` as given, which both servers route.
@@ -2262,9 +2641,9 @@ struct App::Impl {
   }
   // crown: the site's image where available, else the drawn shape. (x, y) is
   // the image's top-left; it is 16 px with the crown in rows 3..12.
-  void draw_crown(float x, float y, float scale = 1) {
-    if (img_crown) blit(img_crown, x, y, scale);
-    else draw_crown_shape(x + S(1) * scale, y + S(5) * scale, S(14) * scale, {0xff, 0xd7, 0x00, 255});
+  void draw_crown(float x, float y, float scale = 1, float alpha = 1) {
+    if (img_crown) blit(img_crown, x, y, scale, alpha);
+    else draw_crown_shape(x + S(1) * scale, y + S(5) * scale, S(14) * scale, {0xff, 0xd7, 0x00, uint8_t(255 * alpha)});
   }
 
   void draw_crown_shape(float x, float y, float size, Rgba c) {
@@ -2277,30 +2656,38 @@ struct App::Impl {
 
   void draw_cursors() {
     if (prefs.hide_cursors) return;
-    const auto& ppl = client.participants();
+    const auto ppl = shown_participants();
     // pass 1: arrows + label backgrounds; pass 2: names
     struct Label {
       float x, y;
       const Participant* p;
+      float a;
     };
     std::vector<Label> labels;
     labels.reserve(ppl.size());
     struct Crowned {
-      float x, y, size;
+      float x, y, size, a;
     };
     std::vector<Crowned> crowned;  // like the site: the crown after the cursor's name
     struct Hatted {
       const SiteImg* img;
-      float x, y, size;
+      float x, y, size, a;
     };
     std::vector<Hatted> hatted;  // hats: after the name (or beside the crown), like the hats script
     struct Tagged {
       const Participant* p;
       float x, y;  // where the tag's text goes
+      float a;
     };
     std::vector<Tagged> tagged;  // like the site's .curtag: the tag badge before the name
-    for (auto& up : ppl) {
-      const Participant& p = *up;
+    for (const Shown& sh : ppl) {
+      const Participant& p = *sh.p;
+      const float fa = sh.a;  // joining / leaving fade
+      if (fa <= 0) continue;
+      auto A = [fa](Rgba c) {
+        c.a = uint8_t(float(c.a) * fa);
+        return c;
+      };
       if (!show_own_cursor && p.id == client.own_id()) continue;
       if (prefs.hide_bots && is_bot(p)) continue;
       // your own cursor moves as sent (rate-limited like the server), smoothed
@@ -2317,15 +2704,15 @@ struct App::Impl {
       };
       if (img_cursor) {
         // the site's pointer: the image's tip is ~2 px in from its corner
-        blit(img_cursor, x - S(2) * 1.15f, y - S(2) * 1.15f, 1.15f);
+        blit(img_cursor, x - S(2) * 1.15f, y - S(2) * 1.15f, 1.15f, fa);
       } else {
         const float o = std::max(1.f, S(1.2f));
-        const Rgba outline{0, 0, 0, 200};
+        const Rgba outline = A({0, 0, 0, 200});
         arrow(-o, 0, outline);
         arrow(o, 0, outline);
         arrow(0, -o, outline);
         arrow(0, o, outline);
-        arrow(0, 0, p.color);
+        arrow(0, 0, A(p.color));
       }
       auto sz = text.measure(Font::Normal, p.name);
       const float lx = x + S(10), ly = y + S(24);
@@ -2335,7 +2722,7 @@ struct App::Impl {
       // it), raised 8 px so it straddles the label's top edge: of the 16 px
       // image (crown drawn in rows 3..12), the top 7 px stick out above. Here
       // the size and offset follow the label's real height (font, UI scale).
-      const bool has_crown = client.channel().crown.present && client.channel().crown.participant_id == p.id;
+      const bool has_crown = !sh.ghost && client.channel().crown.present && client.channel().crown.participant_id == p.id;
       const float cs = has_crown ? std::round(box_h * 16.f / 17.f) : 0.f;
       const float gap = has_crown ? S(2) : 0.f;
       // Hats, placed like the hats script (measured in the browser with the site's
@@ -2344,7 +2731,7 @@ struct App::Impl {
       //    edge is flush with the label's and whose top is 6 px above the label's;
       //  - with the crown, 17 px in from the label's right edge, 6 px up (over the
       //    end of the name, beside the crown), and the label doesn't widen.
-      const SiteImg* hat = hat_of(p.id);
+      const SiteImg* hat = hat_of(sh);
       const float hs = hat ? std::round(box_h * 16.f / 18.f) : 0.f;
       const float hat_w = hat && !has_crown ? hs - S(5) : 0.f;  // the hat replaces the right padding
       // Tag: like the site's .curtag, a rounded badge in the tag's color at the
@@ -2358,25 +2745,25 @@ struct App::Impl {
       }
       const float name_x = tag_w > 0 ? lx + S(2) + tag_w + S(5) : lx + S(5);
       const float label_w = (name_x - lx) + sz.w + S(5) + gap + cs + hat_w;
-      batch.rrect({lx, ly, label_w, box_h}, S(3), p.color);
+      batch.rrect({lx, ly, label_w, box_h}, S(3), A(p.color));
       if (tag_w > 0) {
         const float th = box_h - S(2);
-        batch.rrect({lx + S(2), ly + S(1), tag_w, th}, std::min(S(5), th / 2), p.tag_color);
-        tagged.push_back({&p, lx + S(2) + S(4), ly + S(1) + (th - tts.h) / 2});
+        batch.rrect({lx + S(2), ly + S(1), tag_w, th}, std::min(S(5), th / 2), A(p.tag_color));
+        tagged.push_back({&p, lx + S(2) + S(4), ly + S(1) + (th - tts.h) / 2, fa});
       }
-      labels.push_back({name_x, ly + S(1), &p});
-      if (has_crown) crowned.push_back({name_x + sz.w + gap, ly - std::round(cs * 7.f / 16.f), cs});
+      labels.push_back({name_x, ly + S(1), &p, fa});
+      if (has_crown) crowned.push_back({name_x + sz.w + gap, ly - std::round(cs * 7.f / 16.f), cs, fa});
       if (hat) {
-        if (has_crown) hatted.push_back({hat, lx + label_w - std::round(hs * 17.f / 16.f) - hs, ly - std::round(hs * 6.f / 16.f), hs});
-        else hatted.push_back({hat, name_x + sz.w, ly - std::round(hs * 6.f / 16.f), hs});
+        if (has_crown) hatted.push_back({hat, lx + label_w - std::round(hs * 17.f / 16.f) - hs, ly - std::round(hs * 6.f / 16.f), hs, fa});
+        else hatted.push_back({hat, name_x + sz.w, ly - std::round(hs * 6.f / 16.f), hs, fa});
       }
     }
     batch.flush(ren);
-    for (auto& t : tagged) text.draw(Font::Small, t.p->tag_text, t.x, t.y, kWhite);
+    for (auto& t : tagged) text.draw(Font::Small, t.p->tag_text, t.x, t.y, Rgba{255, 255, 255, uint8_t(255 * t.a)});
     for (auto& l : labels)
-      text.draw(Font::Normal, l.p->name, l.x, l.y, kWhite);
-    for (const auto& c : crowned) draw_crown(c.x, c.y, c.size / S(16));
-    for (const auto& h : hatted) blit(*h.img, h.x, h.y, h.size / S(16));
+      text.draw(Font::Normal, l.p->name, l.x, l.y, Rgba{255, 255, 255, uint8_t(255 * l.a)});
+    for (const auto& c : crowned) draw_crown(c.x, c.y, c.size / S(16), c.a);
+    for (const auto& h : hatted) blit(*h.img, h.x, h.y, h.size / S(16), h.a);
     batch.flush(ren);
   }
 
@@ -2485,10 +2872,14 @@ struct App::Impl {
     struct Item {
       FRect r;
       const Participant* p;
+      float a;
+      bool ghost;
+      const SiteImg* hat;
     };
     std::vector<Item> items;
-    for (auto& up : client.participants()) {
-      const Participant& p = *up;
+    for (const Shown& sh : shown_participants()) {
+      const Participant& p = *sh.p;
+      if (sh.a <= 0) continue;
       if (prefs.hide_bots && is_bot(p) && p.id != client.own_id()) continue;
       const bool crown = cr.present && cr.participant_id == p.id;
       float w = text.measure(Font::Normal, p.name.empty() ? "?" : p.name).w + S(14);
@@ -2518,7 +2909,7 @@ struct App::Impl {
           hop = S(6) * (1 - t * t * (3 - 2 * t));
         }
       }
-      items.push_back({{x, y - hop, w, hgt}, &p});
+      items.push_back({{x, y - hop, w, hgt}, &p, sh.a, sh.ghost != nullptr, hat_of(sh)});
       x += w + S(5);
     }
     if (!items.empty()) {
@@ -2532,40 +2923,44 @@ struct App::Impl {
       }
       anchors["names"] = nb;
     }
-    for (auto& it : items) batch.rrect(it.r, S(3), it.p->color);
+    for (auto& it : items) batch.rrect(it.r, S(3), Rgba{it.p->color.r, it.p->color.g, it.p->color.b, uint8_t(it.p->color.a * it.a)});
     batch.flush(ren);
     for (auto& it : items) {
       const Participant& p = *it.p;
+      auto A = [&](Rgba c) {
+        c.a = uint8_t(float(c.a) * it.a);
+        return c;
+      };
       float tx = it.r.x + S(7);
       auto tag = [&](std::string_view t, Rgba bg, Rgba fg) {
         auto ts = text.measure(Font::Small, t);
-        batch.rrect({tx, it.r.y + (it.r.h - ts.h - S(2)) / 2, ts.w + S(8), ts.h + S(2)}, S(2), bg);
+        batch.rrect({tx, it.r.y + (it.r.h - ts.h - S(2)) / 2, ts.w + S(8), ts.h + S(2)}, S(2), A(bg));
         batch.flush(ren);
-        text.draw(Font::Small, t, tx + S(4), it.r.y + (it.r.h - ts.h) / 2, fg);
+        text.draw(Font::Small, t, tx + S(4), it.r.y + (it.r.h - ts.h) / 2, A(fg));
         tx += ts.w + S(12);
       };
       if (p.has_tag) tag(p.tag_text, p.tag_color, kWhite);
       if (p.vanished) tag("VANISH", {0x00, 0xff, 0xcc, 255}, kBlack);
-      const bool crowned = cr.present && cr.participant_id == p.id;
+      const bool crowned = !it.ghost && cr.present && cr.participant_id == p.id;
       if (crowned) {  // the crown sits on top of the badge
-        draw_crown(it.r.x + S(4), it.r.y - S(6));  // resting on the top edge of the badge
+        draw_crown(it.r.x + S(4), it.r.y - S(6), 1, it.a);  // resting on the top edge of the badge
         batch.flush(ren);
       }
-      if (const SiteImg* h = hat_of(p.id)) {  // like the hats script: 16 px, top -8, left 4 (20 beside a crown)
+      if (const SiteImg* h = it.hat) {  // like the hats script: 16 px, top -8, left 4 (20 beside a crown)
         batch.flush(ren);
-        blit(*h, it.r.x + S(crowned ? 20 : 4), it.r.y - S(8));
+        blit(*h, it.r.x + S(crowned ? 20 : 4), it.r.y - S(8), 1, it.a);
       }
       // like the site: white names whatever the badge color (the text shadow keeps
       // them readable); red when muted
-      const Rgba tc = (p.muted_notes || p.muted_chat) ? Rgba{0xff, 0x4a, 0x4a, 255} : kWhite;
+      const Rgba tc = A((p.muted_notes || p.muted_chat) ? Rgba{0xff, 0x4a, 0x4a, 255} : kWhite);
       const auto ns = text.draw(Font::Normal, p.name.empty() ? "?" : p.name, tx, it.r.y + S(3), tc);
       (void)ns;
-      if (p.id == client.own_id()) {  // like the site: a small "Me" centered on the badge's top edge
+      if (!it.ghost && p.id == client.own_id()) {  // like the site: a small "Me" centered on the badge's top edge
         const auto ms = text.measure(Font::Small, "Me");
         const float mx = std::round(it.r.x + (it.r.w - ms.w) / 2), my = std::max(0.f, std::round(it.r.y - ms.h * 0.6f));
-        text.draw(Font::Small, "Me", mx, my, kWhite);
+        text.draw(Font::Small, "Me", mx, my, A(kWhite));
       }
-      if (clicked(it.r, Base)) {
+      if (!it.ghost && clicked(it.r, Base)) {
         if (p.id == client.own_id()) {
           open_modal(Modal::UserSettings);  // like the site: your own name opens the name/color dialog
         } else {
@@ -2592,6 +2987,7 @@ struct App::Impl {
       items.push_back({p->muted_notes ? "Unmute notes" : "Mute notes", 1});
       items.push_back({p->muted_chat ? "Unmute chat" : "Mute chat", 2});
       items.push_back({"Send DM", 3});
+      if (prefs.drawings) items.push_back({drawing_muted(p->id) ? "Show drawings" : "Hide drawings", 20});
       // staff / owner items, shown like the site only with the right to use them
       if (owner || client.has_permission("chownAnywhere")) {
         if (!client.channel().settings.lobby) items.push_back({"Give crown", 4});
@@ -2673,6 +3069,7 @@ struct App::Impl {
       if (clicked(row, Popup)) {
         switch (act) {
           case 1: p->muted_notes = !p->muted_notes; break;
+          case 20: set_drawing_muted(*p, !drawing_muted(p->id)); break;
           case 2: p->muted_chat = !p->muted_chat; break;
           case 3:
             dm_target = p->user_id.empty() ? p->id : p->user_id;
@@ -3199,18 +3596,16 @@ struct App::Impl {
     const float k = side ? 1.f : chat_open_anim.pos / 100.f;
     if (k > 0.001f && !side) {  // (the sidebar has its own floating panel)
       // A panel like the dialogs', so open chat stands out from the room behind it:
-      // its flat top tucks under the piano (clipped there, with a highlight along
-      // the edge); a light border and a shadow around the rest.
-      const float tuck = S(10);
-      const float ph = area_h + reply_h + input_h + S(8) + tuck;
-      const SDL_Rect pc{0, int(area_top), int(cw + S(16)), int(H)};
+      // rounded all round, with a light border and a shadow. It rises from
+      // behind the bottom bar (clipped below the piano while it does).
+      const float gap = S(4);  // between the piano and the panel's top
+      const float ph = area_h + reply_h + input_h + S(8) + gap;
+      const SDL_Rect pc{0, int(area_top - S(2)), int(cw + S(16)), int(H)};
       SDL_SetRenderClipRect(ren, &pc);
-      const FRect pr{S(6), area_top - tuck + (1 - k) * ph, cw, ph};
+      const FRect pr{S(6), area_top - S(2) + (1 - k) * ph, cw, ph};
       batch.rrect({pr.x + S(2), pr.y + S(4), pr.w, pr.h}, S(8), {0, 0, 0, uint8_t(60 * k)});  // shadow
       batch.rrect(pr, S(8), ui(Rgba{0x18, 0x18, 0x1a, uint8_t(205 * k)}));
       batch.rring(pr, S(8), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, uint8_t(55 * k)}));
-      const float top = std::max(area_top, pr.y + tuck);
-      batch.rect(pr.x + S(1), top, pr.w - S(2), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, uint8_t(55 * k)}));
       batch.flush(ren);
       SDL_SetRenderClipRect(ren, nullptr);
     }
@@ -3305,7 +3700,7 @@ struct App::Impl {
           if (focus != &chat_input) set_focus(&chat_input);
         }
       }
-      {  // like the site: text-shadow 1px 1px, #888 (#aaa while chatting), keeps dark names readable
+      if (text_shadow_k() > 0) {  // like the site: text-shadow 1px 1px, #888 (#aaa while chatting), keeps dark names readable
         const float o = std::max(1.f, std::round(S(1)));
         draw_chat_prefix(l, x + o, by + o, alpha(chat_shadow_for({})), alpha(chat_shadow_for({})), true);
         draw_chat_name(l, x + pre_w + o, by + o, alpha, true);
@@ -4850,6 +5245,11 @@ struct App::Impl {
                "Others see your cursor move only while you hold Shift");
         toggle("Hide all bots", prefs.hide_bots, "Users tagged BOT: their name and cursor");
         toggle("Snowflakes", prefs.snowflakes);
+        section("DRAWINGS");
+        if (toggle("Show and make drawings", prefs.drawings,
+                   "From the MPP drawing userscript: Shift+drag to draw, Ctrl+drag to erase") &&
+            !prefs.drawings)
+          drawings_off();
         section("SITE IMAGES");
         info(img_crown ? "Crown, cursor and icons are loaded from " + site_dir
                        : "Not found: " + site_dir + " (use --site-assets DIR)");
@@ -4874,6 +5274,9 @@ struct App::Impl {
           int idx = prefs.light_theme ? 1 : 0;
           if (choice("Mode", {"Dark", "Light"}, idx)) prefs.light_theme = idx == 1;
         }
+        section("TEXT");
+        if (choice("Text shadow", {"Site", "Soft", "Dark", "Off"}, prefs.text_shadow)) apply_text_shadow();
+        info("Site: like multiplayerpiano.net (grey, 1 px). Soft: fainter. Dark: black. Off: none.");
         section("UI COLOR");
         info("Used for highlights, selections, switches and the active tab.");
         {
@@ -5621,6 +6024,7 @@ struct App::Impl {
     midi_tick(now);
     discord_tick(now);
     hat_tick(now);
+    draw_tick(now);
     if (prefs.cancel_dms && !dm_target.empty() && client.status() == MppClient::Status::Connected) {
       bool here = false;
       for (auto& up : client.participants())
@@ -5706,6 +6110,7 @@ struct App::Impl {
     top_layer = modal != Modal::None                                             ? ModalL
                 : (room_list_open || sound_list_open || more_open || !menu_participant.empty()) ? Popup
                                                                                    : Base;
+    drawing_input(now_ms);  // Shift/Ctrl+drag: before the widgets and the piano see the press
     if (focus == &chat_input && !room_chat_on()) set_focus(nullptr);
     {  // fade the chat out/in over 250 ms when the room turns chat off/on (site: fadeOut(#chat, 250))
       const float want = room_chat_on() ? 1.f : 0.f;
@@ -5786,6 +6191,7 @@ struct App::Impl {
     draw_bottom_bar();
     draw_dropped_crown(now, true);  // above the bar and cursors, like the site's
     draw_notifications(now);
+    draw_drawings(now_ms);  // like the script's canvas: over the page, under popups here
     draw_room_list();
     draw_sound_list();
     draw_more_menu();
@@ -6190,7 +6596,10 @@ void App::on_custom(const std::string& from, const std::string& data_json) { d_-
 void App::on_channel() {
   // remember the last room (used at launch when "Rejoin the last room" is on)
   if (!d_->client.channel().id.empty()) d_->cfg.set("room", d_->client.channel().id);
+  d_->part_channel();
   d_->broadcast_hat();  // like the hats script: tell the room on (re)join
 }
+
+void App::on_participant_left(const Participant& p) { d_->part_left(p); }
 
 }  // namespace mpp

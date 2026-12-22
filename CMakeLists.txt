@@ -45,6 +45,7 @@ add_library(mppcore STATIC
   src/audio/synth.cpp
   src/audio/sf2.cpp
   src/app/chat_format.cpp
+  src/app/drawboard.cpp
   src/util/config.cpp
 )
 target_include_directories(mppcore PUBLIC src)

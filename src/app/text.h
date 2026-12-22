@@ -34,6 +34,11 @@ class Text {
   // shadow=true: a drop-shadow pass (emoji are skipped so they stay crisp)
   Size draw(Font f, std::string_view s, float x, float y, Rgba color, int wrap = 0, bool shadow = false);
   float line_height(Font f) const { return line_h_[int(f)]; }
+  // The font's size in pixels (at the current scale).
+  float px_size(Font f) const;
+  // A string rendered once in white (for scaling, rotating, tinting); the
+  // caller owns the texture. Null on failure.
+  SDL_Texture* render_texture(Font f, std::string_view s, int* w, int* h);
 
   // Rich text: runs of different fonts laid out together with word wrap.
   // Pieces carry the index of the span they came from, so the caller decides
@@ -56,6 +61,9 @@ class Text {
   // first (a faint light one under dark text). Callers that draw their own
   // shadow pass, or sit on white fields, turn it off around their drawing.
   bool auto_shadow = true;
+  // The shadow's color and strength (Settings → Appearance → Text shadow): 0 = none.
+  Rgba shadow_rgb{0x44, 0x44, 0x44, 255};
+  float shadow_k = 1;
   struct NoShadow {
     Text& t;
     bool was;
