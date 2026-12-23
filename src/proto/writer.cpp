@@ -98,6 +98,10 @@ void settings_into(std::string& s, const ChannelSettings& st) {
   s += st.crownsolo ? "true" : "false";
   s += ",\"no cussing\":";
   s += st.no_cussing ? "true" : "false";
+  s += ",\"noindex\":";
+  s += st.noindex ? "true" : "false";
+  s += ",\"allowBots\":";
+  s += st.allow_bots ? "true" : "false";
   if (!st.color.empty()) {
     s += ",\"color\":";
     escape_into(s, st.color);

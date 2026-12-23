@@ -247,6 +247,13 @@ struct Notice {
 
 enum class Modal { None, NewRoom, RoomSettings, Settings, UserSettings, Prompt, SiteBan, Login, Antibot };
 
+// What can be docked in the sidebars (and floats otherwise)
+enum class Pane : int { Chat, Rooms, People, Midi, Settings, RoomSettings, Admin, Log, NewRoom, Profile, SiteBan, Count };
+constexpr int kPanes = int(Pane::Count);
+constexpr const char* kPaneTitle[kPanes] = {"Chat", "Rooms", "People", "MIDI", "Settings", "Room", "Admin Panel", "Log",
+                                             "New Room", "Name & Color", "Site Ban"};
+constexpr const char* kPaneKey[kPanes] = {"chat", "rooms", "people", "midi", "settings", "room", "admin", "log", "newroom", "profile", "siteban"};
+
 // The site's ban reasons: {value sent, label shown}. The last is "Custom...".
 constexpr std::pair<const char*, const char*> kBanReasons[] = {
     {"Discrimination against others", "Discrimination"},
@@ -371,8 +378,13 @@ struct App::Impl {
   Modal modal = Modal::None;
   bool room_list_open = false;
   float room_k = 0;  // room list open/collapse animation: 0 closed .. 1 open
+  float room_list_h = 0;  // the room list's height as dragged (unscaled px); 0: fit the rooms
+  bool room_drag = false;  // dragging its top edge
+  float room_drag_y0 = 0, room_drag_h0 = 0;
+  double room_edge_click_t = -1e9;
+  float room_list_full_h = 0;  // its height last frame (a resize starts from it)
   std::string menu_participant;  // participant popup
-  FRect menu_anchor;
+  FRect menu_anchor;  // the participant's badge it opens under (window coordinates)
   std::string* focus = nullptr;  // text field with keyboard focus
   LineEdit edit;                 // caret/selection of the focused field
   float edit_scroll = 0;         // horizontal scroll of the focused field
@@ -399,6 +411,16 @@ struct App::Impl {
     return {uint8_t(255 - c.r), uint8_t(255 - c.g), uint8_t(255 - c.b), c.a};
   }
   Rgba acc(uint8_t a = 255) const { return {ui_accent.r, ui_accent.g, ui_accent.b, a}; }
+  // The bar: along the bottom (like the site) or the top (Settings → Appearance).
+  // What it opens (room list, instruments, ⋯) drops from it either way.
+  static constexpr float kBarH = 40;
+  float bar_y() const { return prefs.bar_top ? 0.f : float(H) - S(kBarH); }
+  float top_inset() const { return prefs.bar_top ? S(kBarH) : 0.f; }     // room it takes at the top
+  float bottom_inset() const { return prefs.bar_top ? 0.f : S(kBarH); }  // ... and at the bottom
+  // y of a popup h tall opening from the bar; k 0..1 is how far it has appeared (it slides in from the bar)
+  float bar_popup_y(float h, float k = 1, float slide = 10) const {
+    return prefs.bar_top ? S(kBarH) + S(4) - (1 - k) * S(slide) : float(H) - S(kBarH) - h - S(4) + (1 - k) * S(slide);
+  }
   // the accent blended into the panel color (row highlights)
   Rgba acc_dim(float t) const {
     const Rgba base = prefs.light_theme ? Rgba{0xf2, 0xf2, 0xf4, 255} : Rgba{0x1c, 0x1c, 0x1c, 255};
@@ -439,6 +461,10 @@ struct App::Impl {
   bool cursor_is_hand = false;
   SDL_Cursor* cursor_resize = nullptr;
   bool want_resize = false, cursor_is_resize = false;
+  SDL_Cursor* cursor_resize_ns = nullptr;
+  bool want_resize_ns = false, cursor_is_resize_ns = false;
+  SDL_Cursor* cursor_resize_nwse = nullptr;
+  bool want_resize_nwse = false, cursor_is_resize_nwse = false;
   // Smoothly animated scroll offset: input moves target, pos eases toward it.
   struct Smooth {
     float target = 0, pos = 0;
@@ -450,6 +476,12 @@ struct App::Impl {
   };
   Smooth chat_sc, room_sc, sound_sc;
   Smooth chat_open_anim;  // 0..100: the open-chat panel sliding up
+  Smooth chat_push;       // px: new messages start below the chat's bottom edge and slide up into place
+  uint64_t chat_seen_seq = 0;  // the newest message drawn so far
+  Smooth names_anim{100, 100};  // 0..100: the names row, slid up out of sight while People is docked
+  float names_h = 0;            // its height last frame (how far it slides)
+  Smooth chat_dock_anim;  // 0..100: the floating chat sliding away while chat is docked
+  bool ls_on = false;     // subscribed to the room list
   float room_chat_k = 1;  // 1: the room allows chat, 0: hidden (fades between)
   SDL_Texture* chat_fade_tex = nullptr;  // chat drawn here while it fades
   int chat_fade_w = 0, chat_fade_h = 0;
@@ -507,13 +539,24 @@ struct App::Impl {
     bool dark_bg = false, hide_cursors = false, hide_bots = false, own_cursor = false, snowflakes = false;
     bool smooth_cursors = true, reduce_motion = false, vsync = true;
     int fps_cap = 0;  // 0 = unlimited
-    int text_shadow = 0;  // 0 site, 1 soft, 2 dark, 3 off
+    int text_shadow = 0;  // 0 default (the site's), 1 soft, 2 dark, 3 off
+    bool bar_top = false;
+    bool console_log = true;  // chat and the Log panel's events to stdout (the browser console on the web)  // the bottom bar along the top instead
+    int chat_style = 0;  // 0 classic (the site's), 1 Discord-like (avatars, name above, grouped)
+    bool hide_hidden_rooms = false;  // staff: leave hidden rooms out of the room list (screensharing)
+    bool hide_spy_dms = false;       // staff: leave other people's DMs (socialspy) out of chat
+    bool chat_slide = true;          // new messages slide up into the chat
+    bool player_count = false;  // the site's "N people are playing"
+    int player_count_pos = 0;   // 0 bottom left, 1 bottom right, 2 top left, 3 top right
     bool light_theme = false;
     bool midi_out_own = true;  // site default: "Output own notes to MIDI"
     bool rejoin_room = false;  // launch into the last room instead of the lobby
     bool cursor_shift_only = false;  // send cursor moves only while Shift is held
     bool fullscreen = false;         // desktop only (F11); the browser has its own
     bool drawings = false;           // the drawing userscript's shapes (off unless turned on)
+    bool afk_badges = true;          // the site's "AFK" tag on the names of people who are away
+    bool chat_toggles_float = false; // the chat settings' switches on the floating chat too
+    bool log_joins = true, log_names = true, log_colors = false;  // what the Log panel records
     float ui_scale = 1.f;            // times the display's own scale (Settings → Appearance)
   } prefs;
   static constexpr float kUiScaleMin = 0.6f, kUiScaleMax = 2.f;
@@ -534,13 +577,14 @@ struct App::Impl {
             {"piano_notes", &prefs.piano_notes},         {"piano_hide", &prefs.piano_hide},
             {"midi_no_drums", &prefs.midi_no_drums},     {"dark_bg", &prefs.dark_bg},
             {"hide_cursors", &prefs.hide_cursors},       {"hide_bots", &prefs.hide_bots},
-            {"own_cursor", &prefs.own_cursor},           {"snowflakes", &prefs.snowflakes},
+            {"own_cursor", &prefs.own_cursor},           {"snowflakes", &prefs.snowflakes}, {"player_count", &prefs.player_count}, {"hide_hidden_rooms", &prefs.hide_hidden_rooms}, {"hide_spy_dms", &prefs.hide_spy_dms}, {"chat_slide", &prefs.chat_slide}, {"bar_top", &prefs.bar_top}, {"console_log", &prefs.console_log},
             {"smooth_cursors", &prefs.smooth_cursors},   {"reduce_motion", &prefs.reduce_motion},
             {"vsync", &prefs.vsync},                     {"light_theme", &prefs.light_theme},
             {"midi_out_own", &prefs.midi_out_own},
             {"rejoin_room", &prefs.rejoin_room},
             {"cursor_shift_only", &prefs.cursor_shift_only}, {"drawings", &prefs.drawings},
-            {"fullscreen", &prefs.fullscreen}};
+            {"fullscreen", &prefs.fullscreen}, {"afk_badges", &prefs.afk_badges},
+            {"chat_toggles_float", &prefs.chat_toggles_float}, {"log_joins", &prefs.log_joins}, {"log_names", &prefs.log_names}, {"log_colors", &prefs.log_colors}};
   }
   void load_prefs() {
     // like the site, snowflakes default on in December
@@ -557,21 +601,31 @@ struct App::Impl {
     if (!opt.vsync) prefs.vsync = false;  // --no-vsync wins
     prefs.fps_cap = std::clamp(std::atoi(cfg.get("pref_fps_cap", "0").c_str()), 0, 1000);
     prefs.text_shadow = std::clamp(std::atoi(cfg.get("pref_text_shadow", "0").c_str()), 0, 3);
+    prefs.player_count_pos = std::clamp(std::atoi(cfg.get("pref_player_count_pos", "0").c_str()), 0, 3);
+    prefs.chat_style = std::clamp(std::atoi(cfg.get("pref_chat_style", "0").c_str()), 0, 1);
     prefs.ui_scale = std::clamp(cfg.get_float("pref_ui_scale", 1.f), kUiScaleMin, kUiScaleMax);
     if (text.ready()) apply_scale();  // fonts made before the prefs were read
     if (Rgba c; parse_hex_color(cfg.get("pref_ui_color"), c)) ui_accent = c;
+    force_bg1 = kForceBg1;
+    force_bg2 = kForceBg2;
+    if (Rgba c; parse_hex_color(cfg.get("pref_bg_color"), c)) force_bg1 = c;
+    if (Rgba c; parse_hex_color(cfg.get("pref_bg_color2"), c)) force_bg2 = c;
     apply_prefs();
   }
   void save_prefs() {
     for (auto& [k, v] : pref_bools()) cfg.set(std::string("pref_") + k, *v ? "1" : "0");
     cfg.set("pref_fps_cap", std::to_string(prefs.fps_cap));
     cfg.set("pref_text_shadow", std::to_string(prefs.text_shadow));
+    cfg.set("pref_player_count_pos", std::to_string(prefs.player_count_pos));
+    cfg.set("pref_chat_style", std::to_string(prefs.chat_style));
     {
       char b[16];
       std::snprintf(b, sizeof b, "%.2f", prefs.ui_scale);
       cfg.set("pref_ui_scale", b);
     }
     cfg.set("pref_ui_color", to_hex(ui_accent));
+    cfg.set("pref_bg_color", to_hex(force_bg1));
+    cfg.set("pref_bg_color2", to_hex(force_bg2));
   }
   // Settings → Appearance → Text shadow: the UI's (#444 like the site) and chat's (#888 / #aaa)
   float text_shadow_k() const {
@@ -599,7 +653,7 @@ struct App::Impl {
   // settings dialog state
   int settings_tab = 0, settings_prev_tab = 0;
   double settings_tab_t = -1e9;
-  Smooth tab_ind_x, tab_ind_w, settings_sc;
+  Smooth tab_ind_x, tab_ind_w, settings_sc, hat_sc;  // hat_sc: the hat grid's own scroll
   std::map<const void*, float> switch_anim;  // toggle knob positions
   // spoiler reveal animation: (line seq, spoiler) -> 0 hidden .. 1 shown
   std::map<std::pair<uint64_t, int>, float> spoiler_anim;
@@ -607,18 +661,62 @@ struct App::Impl {
   struct Flake {
     float x, y;
     float z;       // depth 0 (far) .. 1 (near): scales size, opacity and speed
-    float wob;     // wobble angle
-    float wob_sp;  // wobble speed (rad/s)
-    float drift;   // slight sideways drift (px/s at scale 1)
+    float wob;     // flutter phase
+    float wob_sp;  // flutter speed (rad/s)
+    float vx, vy;  // velocity (px/s), easing toward the wind and its fall speed
+    float fall;    // its own fall speed (unscaled px/s up close)
+    float sway;    // flutter strength (unscaled px/s)
   };
   std::vector<Flake> flakes;
+  double snow_t = 0;  // seconds of snow, for the wind
   // chat docked as a left sidebar; the rest of the view is drawn beside it
-  bool chat_sidebar = false;
-  Smooth sidebar_anim;  // animated sidebar width (px)
-  static constexpr float kSidebarDefault = 0.18f;
-  float sidebar_frac = kSidebarDefault;  // sidebar width as a fraction of the window (drag its edge)
-  bool sidebar_drag = false;
-  double sidebar_edge_click_t = -1e9;  // double-click the edge: back to the default width
+  // the sidebars (see "docks" below)
+  struct DockGroup {
+    std::vector<Pane> tabs;
+    int active = 0;  // the tab shown
+    float frac = 1;  // its share of the sidebar's height
+  };
+  static constexpr float kDockDefault = 0.2f;
+  struct Dock {
+    std::vector<DockGroup> groups;
+    bool open = false;
+    float frac = kDockDefault;  // width as a fraction of the window (drag its edge)
+    Smooth anim;                // animated width (px)
+    bool drag = false;          // dragging its inner edge
+    double edge_click_t = -1e9; // double-click the edge: back to the default width
+    int div_drag = -1;          // dragging the divider below this (live) group
+    float div_y0 = 0, div_f0 = 0, div_f1 = 0;
+  };
+  Dock docks[2];             // 0: primary (left), 1: secondary (right)
+  float view_r = 0;          // the secondary sidebar's width (view_off: the primary's)
+  Smooth pane_sc[kPanes];    // each docked pane's scroll
+  float pane_content_h[kPanes] = {};  // how tall each pane's contents were (for those scrolled as a whole)
+  struct PaneDrag {          // a pane being carried to a sidebar (or out of one)
+    bool armed = false, active = false;
+    Pane p = Pane::Count;
+    float x0 = 0, y0 = 0;
+    bool from_win = false;     // moving a free window by its title
+    float gdx = 0, gdy = 0;    // where it was grabbed, from the window's corner
+    FRect home{};              // the window's place before the move
+  } pdrag;
+  // free windows: panels placed anywhere over the room (window coordinates)
+  struct FreeWin {
+    Pane p;
+    FRect u;  // where you put it, in unscaled units: the screen it's shown on (and the UI scale)
+              // may change; what's drawn is this, scaled and fitted to the window (win_rect)
+    double t0 = -1e9;  // when it opened (grows in); for a closing one, when it closed
+  };
+  std::vector<FreeWin> wins_closing;  // closed with ✕ or its button: shrinking away
+  SDL_Texture* win_tex = nullptr;     // a window drawn here while it grows or shrinks
+  int win_tex_w = 0, win_tex_h = 0;
+  std::vector<FreeWin> wins;  // back to front
+  Pane win_resize = Pane::Count;  // the window being resized by its corner (by pane: clicking reorders them)
+  float wr_x0 = 0, wr_y0 = 0;
+  FRect wr_r0{};
+  int win_hot = -1;           // the frontmost window under the mouse (it gets the mouse)
+  Pane float_pane = Pane::Count;  // People / Admin floating over the room
+  double float_open_t = 0;
+  bool settings_docked = false;   // draw_settings() is drawing into a panel
   int full_W = 0;       // window width; W is the main view's width
   float view_off = 0;   // main view's left edge in the window
   float raw_mx = 0;     // mouse x in window coordinates
@@ -635,6 +733,9 @@ struct App::Impl {
   // Modals are drawn into a texture and composited with an opacity, so they
   // fade in, and the last frame keeps fading out after the modal closes.
   SDL_Texture* modal_tex = nullptr;
+  float modal_dx = 0, modal_dy = 0;  // a dialog moved by its title (the ones that don't dock)
+  bool modal_moving = false;
+  float modal_mx0 = 0, modal_my0 = 0, modal_dx0 = 0, modal_dy0 = 0;
   SDL_Texture* piano_tex = nullptr;  // "spin" rooms: the piano is drawn here, then rotated
   int piano_tex_w = 0, piano_tex_h = 0;
   int modal_tex_w = 0, modal_tex_h = 0;
@@ -655,6 +756,8 @@ struct App::Impl {
     bool enabled = true, active = false;
     const char* id = nullptr;
     std::function<void(float)> act;  // gets the x it was clicked at
+    int group = 0;           // buttons are grouped, with a separator between groups
+    bool menu_only = false;  // always in the "⋯" menu
   };
   std::vector<BarItem> more_items;
   bool more_open = false, more_has_volume = false;
@@ -731,14 +834,20 @@ struct App::Impl {
 
   // target colors of the current room
   // Like the site: the room's color and color2; without color2, color minus
-  // 0x40 per channel; without a color (or with "Force dark background"), the
-  // site's defaults #220022 / #000022.
+  // 0x40 per channel; without a color, the site's defaults #220022 / #000022.
+  // "Force background color(s)" uses your two colors everywhere (by default
+  // those same dark ones).
+  static constexpr Rgba kForceBg1{0x22, 0x00, 0x22, 255}, kForceBg2{0x00, 0x00, 0x22, 255};
+  Rgba force_bg1 = kForceBg1, force_bg2 = kForceBg2;
+  std::string f_bg1, f_bg2;  // their hex fields in Settings
   bool room_has_color() const {
     Rgba c;
     return client.online() && !prefs.dark_bg && parse_hex_color(client.channel().settings.color, c);
   }
   Rgba room_color_target() const {
-    if (!client.online() && !prefs.dark_bg) return {0x3b, 0x50, 0x54, 255};  // offline: our own
+    if (prefs.dark_bg) return force_bg1;
+    if (rs_previewing()) return rs_pc1;  // Room Settings: the colors being edited
+    if (!client.online()) return {0x3b, 0x50, 0x54, 255};  // offline: our own
     if (!room_has_color()) return {0x22, 0x00, 0x22, 255};
     return hex_or(client.channel().settings.color, {0x22, 0x00, 0x22, 255});
   }
@@ -748,7 +857,9 @@ struct App::Impl {
       auto d = [](uint8_t v) { return uint8_t(std::max(0, int(v) - 0x40)); };
       return Rgba{d(c.r), d(c.g), d(c.b), 255};
     };
-    if (!client.online() && !prefs.dark_bg) return minus40(c1);
+    if (prefs.dark_bg) return force_bg2;
+    if (rs_previewing()) return rs_pc2;
+    if (!client.online()) return minus40(c1);
     if (!room_has_color()) return {0x00, 0x00, 0x22, 255};
     Rgba c2;
     if (parse_hex_color(client.channel().settings.color2, c2)) return c2;
@@ -823,10 +934,13 @@ struct App::Impl {
     if (prefs.light_theme) light_ns.emplace(text);  // no #444 smear under dark text
     const bool hov = enabled && hit(r, layer);
     const float hk = hover_k(r, hov, 1);
-    Rgba bg = active ? mix(acc(230), mix(acc(230), kWhite, 0.15f), hk)
-                     : mix(ui(Rgba{0x22, 0x22, 0x22, 200}), ui(Rgba{0x50, 0x50, 0x50, 230}), hk);
-    if (!enabled) bg = ui(Rgba{0x22, 0x22, 0x22, 110});
+    // solid and outlined so it stands out from dark panels and dialogs
+    Rgba bg = active ? mix(acc(235), mix(acc(235), kWhite, 0.15f), hk)
+                     : mix(ui(Rgba{0x3a, 0x3a, 0x3d, 245}), ui(Rgba{0x52, 0x52, 0x56, 250}), hk);
+    if (!enabled) bg = ui(Rgba{0x2c, 0x2c, 0x2f, 200});
     batch.rrect(r, S(3), bg);
+    if (!active || !enabled)
+      batch.rring(r, S(3), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, uint8_t(enabled ? 34 + 30 * hk : 16)}));
     batch.flush(ren);
     auto sz = text.measure(Font::Normal, label);
     const float iw = ic ? S(16) + S(5) : 0;
@@ -955,6 +1069,7 @@ struct App::Impl {
   bool room_chat_on() const { return !client.online() || client.channel().settings.chat; }
   void set_focus(std::string* f) {
     if (f == &chat_input && !room_chat_on()) f = nullptr;
+    if (f == &chat_input && chat_docked() && !pane_shown(Pane::Chat)) show_docked(Pane::Chat);  // its tab to the front
     if (f == focus) return;
     if (focus == &chat_input) reply = {};  // leaving the chat box drops a pending reply
     focus = f;
@@ -984,6 +1099,8 @@ struct App::Impl {
     }
     cursor_hand = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
     cursor_resize = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE);
+    cursor_resize_ns = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE);
+    cursor_resize_nwse = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NWSE_RESIZE);
     cursor_arrow = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
     ren = SDL_CreateRenderer(win, nullptr);
     if (!ren) {
@@ -1002,8 +1119,9 @@ struct App::Impl {
       return false;
     }
     held_keys.fill(-1);
-    chat_sidebar = cfg.get("chat_sidebar") == "1";
-    if (float f = cfg.get_float("chat_sidebar_w", kSidebarDefault); f > 0.02f && f < 0.95f) sidebar_frac = f;
+    dock_load();
+    wins_load();
+    room_list_h = std::max(0.f, cfg.get_float("room_list_h", 0));
     load_prefs();
     if (opt.audio && audio.open(48000, opt.audio_frames, opt.max_voices)) {
       audio.synth()->set_volume(cfg.get_float("volume", 0.8f));
@@ -1040,11 +1158,14 @@ struct App::Impl {
   // ------------------------------------------------------------------ layout
   void layout() {
     SDL_GetRenderOutputSize(ren, &full_W, &H);
-    sidebar_anim.target = chat_sidebar ? sidebar_width(float(full_W) * sidebar_frac) : 0.f;
-    if (sidebar_drag) sidebar_anim.pos = sidebar_anim.target;  // follow the mouse exactly
-    sidebar_anim.step(anim_dt);
-    view_off = std::floor(sidebar_anim.pos);
-    W = std::max(1, full_W - int(view_off));
+    for (int d = 0; d < 2; d++) {
+      docks[d].anim.target = dock_target(d);
+      if (docks[d].drag) docks[d].anim.pos = docks[d].anim.target;  // follow the mouse exactly
+      docks[d].anim.step(anim_dt);
+    }
+    view_off = std::floor(docks[0].anim.pos);
+    view_r = std::floor(docks[1].anim.pos);
+    W = std::max(1, full_W - int(view_off) - int(view_r));
     const float margin = S(10);
     pw = std::max(float(W) - 2 * margin, 52.f * 2);
     pw = std::floor(pw / 52) * 52;
@@ -1055,7 +1176,7 @@ struct App::Impl {
       pw = std::floor(ph / 0.2f / 52) * 52;
     }
     px = std::floor((float(W) - pw) / 2);
-    py = std::floor(float(H) / 2 - ph / 2 - S(20));
+    py = std::floor(float(H) / 2 - ph / 2 - S(20) + (prefs.bar_top ? S(kBarH) : 0));  // centered in the space the bar leaves
     wkw = pw / 52;
     wkh = std::floor(ph * 0.9f);
     bkw = std::floor(wkw * 0.75f);
@@ -1206,8 +1327,8 @@ struct App::Impl {
       return;
     }
     if (modal != Modal::None) return;
-    if (k.key == SDLK_TAB && !(k.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {  // dock / undock chat
-      set_chat_sidebar(!chat_sidebar);
+    if (k.key == SDLK_TAB && !(k.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {  // the sidebars
+      toggle_dock((k.mod & SDL_KMOD_SHIFT) ? 1 : 0);  // Tab: primary, Shift+Tab: secondary
       return;
     }
     for (const Binding& b : kLayout) {
@@ -1267,6 +1388,10 @@ struct App::Impl {
   }
   // sticky: opened from the button (stays until closed); else 4.5 s, like the site
   void show_midi(bool sticky) {
+    if (docked(Pane::Midi)) {  // docked: the panel instead of a popup
+      if (sticky) show_docked(Pane::Midi);
+      return;
+    }
     const double now = Clock::ms();
     for (auto& n : notices)
       if (n.midi) {
@@ -1520,7 +1645,7 @@ struct App::Impl {
     };
     if (auto a = alias.find(id); a != alias.end()) id = a->second;
     if (id == "piano") return FRect{px, py, pw, ph};
-    if (id == "bottom") return FRect{0, float(H) - S(40), float(W), S(40)};
+    if (id == "bottom") return FRect{0, bar_y(), float(W), S(kBarH)};
     if (id == "quota") return FRect{0, float(H) - S(3), float(W), S(3)};
     if (auto it = anchors.find(id); it != anchors.end()) return it->second;
     return std::nullopt;
@@ -1532,10 +1657,8 @@ struct App::Impl {
       login_offline();
       return;
     }
-    if (room_list_open) {
-      room_list_open = false;
-      client.subscribe_room_list(false);
-    }
+    room_list_open = false;
+    float_pane = Pane::Count;
     sound_list_open = false;
     more_open = false;
     menu_participant.clear();
@@ -1808,9 +1931,9 @@ struct App::Impl {
     }
   }
 
-  // Snow after tsparticles' "snow" preset: dense round flakes falling down
-  // with a wobble, at random depths (zIndex 0..100 with opacity/size/velocity
-  // rates), so far flakes are small, faint and slow.
+  // Snow: dense round flakes at random depths (far ones small, faint and
+  // slow), like tsparticles' "snow" preset on the site, but moved by a gusty
+  // wind and fluttering as they fall instead of sliding down a fixed wobble.
   // Like the site: in a room named "spin" (or ".../spin") the piano turns once a second.
   float piano_spin_deg() const {
     if (!client.online() || prefs.reduce_motion) return 0;
@@ -1895,14 +2018,30 @@ struct App::Impl {
     }
     static std::mt19937 rr(1234);
     std::uniform_real_distribution<float> u(0, 1);
+    const float motion = prefs.reduce_motion ? 0.3f : 1.f;
+    const float dt = std::min(real_dt, 0.05f);
+    snow_t += double(dt) * motion;
+    const float t = float(snow_t);
+    // The wind: a light breeze to one side with slow gusts (a few sines of
+    // unrelated periods, so it never visibly repeats), a little different at
+    // each height. In unscaled px/s.
+    const float gust = 0.55f * std::sin(t * 0.13f) + 0.30f * std::sin(t * 0.31f + 1.3f) +
+                       0.15f * std::sin(t * 0.77f + 2.1f);
+    const float breeze = 10.f + 32.f * gust;
+    auto wind_at = [&](float y) { return breeze + 9.f * std::sin(y / float(std::max(1, H)) * 4.f + t * 0.45f); };
+    auto zf_of = [](float z) { return 0.25f + 0.75f * z; };  // nearer flakes move faster on screen
     auto spawn = [&](bool anywhere) {
       Flake f;
       f.z = u(rr);
       f.x = u(rr) * float(W);
-      f.y = anywhere ? u(rr) * float(H) : -S(12);
+      f.y = anywhere ? u(rr) * float(H) : -S(6) - u(rr) * S(40);  // staggered, so no rows
       f.wob = u(rr) * 6.2832f;
-      f.wob_sp = 1.5f + u(rr) * 2.f;
-      f.drift = (u(rr) - 0.5f) * 12.f;
+      f.wob_sp = 0.9f + u(rr) * 1.6f;
+      f.fall = 45.f + u(rr) * 30.f;  // like real snow: about 1 m/s, each a bit different
+      f.sway = 10.f + u(rr) * 22.f;
+      const float zf = zf_of(f.z);
+      f.vx = S(wind_at(f.y)) * zf * motion;
+      f.vy = S(f.fall) * zf * motion;
       return f;
     };
     // the preset's density: 400 particles per 800x800 css px, scaled down a bit for a window
@@ -1914,20 +2053,35 @@ struct App::Impl {
       // far ones first so near flakes draw on top
       std::sort(flakes.begin(), flakes.end(), [](const Flake& a, const Flake& b) { return a.z < b.z; });
     }
-    const float dt = real_dt;
+    // flakes are light: they take ~0.7 s to catch up with a gust, lagging behind it
+    const float ease = 1.f - std::exp(-dt / 0.7f);
     for (Flake& f : flakes) {
-      const float zf = 0.25f + 0.75f * f.z;
-      const float speed = S(120) * zf * (prefs.reduce_motion ? 0.3f : 1.f);  // ~2 px/frame at 60 fps up front
-      f.y += speed * dt;
-      f.wob += f.wob_sp * dt;
-      f.x += S(f.drift) * zf * dt;
+      const float zf = zf_of(f.z);
+      f.wob += f.wob_sp * dt * motion;
+      // the fall speed rises and falls a little with the gusts (updrafts slow it)
+      const float tx = S(wind_at(f.y)) * zf * motion;
+      const float ty = S(f.fall * (1.f - 0.12f * gust)) * zf * motion;
+      f.vx += (tx - f.vx) * ease;
+      f.vy += (ty - f.vy) * ease;
+      // flutter: rocking side to side, fastest down mid-swing and slowest at
+      // the ends, like a falling leaf; how hard it rocks drifts over time
+      const float rock = 0.6f + 0.4f * std::sin(f.wob * 0.37f + f.z * 9.f);
+      const float side = std::cos(f.wob);
+      f.x += (f.vx + S(f.sway) * zf * rock * side * motion) * dt;
+      f.y += f.vy * (0.8f + 0.35f * std::fabs(side)) * dt;
       const float r = S(0.7f + 2.1f * f.z * f.z);  // up to ~5.6 px across
-      if (f.y - r > float(H) || f.x < -S(20) || f.x > float(W) + S(20)) {
+      // blown off a side: back in on the other; landed: a new one up top
+      const float edge = S(20);
+      if (f.x < -edge) f.x += float(W) + 2 * edge;
+      else if (f.x > float(W) + edge) f.x -= float(W) + 2 * edge;
+      if (f.y - r > float(H)) {
         const float z = f.z;
         f = spawn(false);
         f.z = z;  // keep the depth order
+        f.vx = S(wind_at(f.y)) * zf * motion;
+        f.vy = S(f.fall) * zf * motion;
       }
-      const float wx = f.x + std::cos(f.wob) * S(10) * zf;  // wobble distance 10
+      const float wx = f.x;
       const float a = 0.15f + 0.75f * f.z;
       // one textured quad per flake (a pre-rendered soft disc), all in one draw call
       const SDL_FColor c{1, 1, 1, a};
@@ -2236,6 +2390,7 @@ struct App::Impl {
       return;
     }
     if (p.id == client.own_id()) return;
+    if (prefs.log_joins) log_add({LogEntry::Leave, std::time(nullptr), p.name, {}, p.color, {}, uid_of(p)});
     size_t idx = 0;
     const auto& ppl = client.participants();
     while (idx < ppl.size() && ppl[idx].get() != &p) idx++;
@@ -2247,10 +2402,218 @@ struct App::Impl {
   void part_channel() {
     if (client.channel().id == fade_room) return;  // same room: an update
     fade_room = client.channel().id;
+    if (!fade_room.empty()) log_add({LogEntry::Room, std::time(nullptr), fade_room, {}, {}, {}, {}});
     ghosts.clear();
     joined_at.clear();
     for (auto& up : client.participants()) joined_at[up->id] = -1e9;  // already here
   }
+  // ---- the Log: who joined, left, or changed their name or color ----
+  // Recorded only for what's switched on (so a rainbow name can't push the
+  // rest out), and not for the crowd already in a room you join.
+  struct LogEntry {
+    enum Kind { Join, Leave, Name, Color, Room } kind;
+    std::time_t t;
+    std::string name, old_name;  // Room: the room's name
+    Rgba color{}, old_color{};
+    std::string id;  // the user's _id (copyable in the log)
+  };
+  static std::string uid_of(const Participant& p) { return p.user_id.empty() ? p.id : p.user_id; }
+  const LogEntry* log_copied = nullptr;  // the entry whose id was just copied ("Copied" for 2.5 s)
+  double log_copied_t = -1e18;
+  std::deque<LogEntry> plog;
+  void log_add(LogEntry e) {
+    console_log_entry(e);
+    plog.push_back(std::move(e));
+    if (plog.size() > 1000) plog.pop_front();
+  }
+  // a change in the room you're in (not the list arriving as you join one)
+  bool log_live() const { return client.online() && !fade_room.empty() && client.channel().id == fade_room; }
+  void part_joined(const Participant& p) {
+    if (!log_live() || p.id == client.own_id() || !prefs.log_joins) return;
+    log_add({LogEntry::Join, std::time(nullptr), p.name, {}, p.color, {}, uid_of(p)});
+  }
+  void part_changed(const Participant& p, const std::string& old_name, const std::string& old_color) {
+    if (!log_live()) return;
+    if (p.name != old_name && prefs.log_names)
+      log_add({LogEntry::Name, std::time(nullptr), p.name, old_name, p.color, hex_or(old_color, p.color), uid_of(p)});
+    if (p.color_hex != old_color && prefs.log_colors)
+      log_add({LogEntry::Color, std::time(nullptr), p.name, {}, p.color, hex_or(old_color, Rgba{0x77, 0x77, 0x77, 255}), uid_of(p)});
+  }
+  bool log_shows(const LogEntry& e) const {
+    switch (e.kind) {
+      case LogEntry::Join:
+      case LogEntry::Leave: return prefs.log_joins;
+      case LogEntry::Name: return prefs.log_names;
+      case LogEntry::Color: return prefs.log_colors;
+      default: return true;
+    }
+  }
+  void log_body(Smooth& sc, int L) {
+    // the switches: what's recorded and shown (the same pills as the chat's row)
+    const float fh = chip_h(), pad = S(6);
+    float x = pad;
+    const float y0 = S(5);
+    auto sw = [&](const char* label, bool& v) {
+      const float w = chip_w(label);
+      if (chip({x, y0, w, fh}, label, v, L)) {
+        v = !v;
+        save_prefs();
+        if (opt.persist) cfg.save();
+      }
+      x += w + S(4);
+    };
+    sw("Joins", prefs.log_joins);
+    sw("Names", prefs.log_names);
+    sw("Colors", prefs.log_colors);
+    {
+      const float w = chip_w("Clear");
+      if (x + w <= float(W) - pad && chip({float(W) - pad - w, y0, w, fh}, "Clear", false, L, !plog.empty())) plog.clear();
+    }
+    const float top = y0 + fh + S(5);
+    batch.rect(pad, top, float(W) - 2 * pad, std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 18}));  // like chat's
+    batch.flush(ren);
+    const float vh = std::max(0.f, float(H) - top);
+    std::vector<const LogEntry*> rows;
+    for (const auto& e : plog)
+      if (log_shows(e)) rows.push_back(&e);
+    const float rh = text.line_height(Font::Normal) + S(4);
+    const float content = float(rows.size()) * rh + S(6);
+    // newest at the bottom, like chat; the wheel goes back in time
+    if (in.wheel != 0 && in.mx >= 0 && in.mx < float(W) && in.my >= top && in.my < float(H)) sc.target += in.wheel * S(60);
+    sc.target = std::clamp(sc.target, 0.f, std::max(0.f, content - vh));
+    sc.step(anim_dt);
+    const Rgba dim = ui(Rgba{0x88, 0x88, 0x88, 255}), fg = ui(Rgba{0xdd, 0xdd, 0xdd, 255});
+    if (rows.empty()) {
+      const char* m = "Nothing yet";
+      const auto ms = text.measure(Font::Normal, m);
+      text.draw(Font::Normal, m, (float(W) - ms.w) / 2, top + vh / 2 - ms.h / 2, dim);
+      return;
+    }
+    const SDL_Rect clip{0, int(top), W, int(vh)};
+    SDL_SetRenderClipRect(ren, &clip);
+    float y = float(H) - S(4) + sc.pos;
+    const float tl = text.line_height(Font::Small), nl = text.line_height(Font::Normal);
+    for (size_t i = rows.size(); i-- > 0;) {
+      y -= rh;
+      if (y > float(H)) continue;
+      if (y + rh < top) break;
+      const LogEntry& e = *rows[i];
+      if (e.kind == LogEntry::Room) {  // you joined a room: a divider
+        const std::string t = e.name;
+        const auto ts = text.measure(Font::Small, t);
+        const float cy = y + rh / 2;
+        const float tx = std::max(S(8), (float(W) - ts.w) / 2);
+        batch.rect(S(8), cy, std::max(0.f, tx - S(14)), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 30}));
+        batch.rect(tx + ts.w + S(6), cy, std::max(0.f, float(W) - S(8) - (tx + ts.w + S(6))), std::max(1.f, S(1)),
+                   ui(Rgba{0xff, 0xff, 0xff, 30}));
+        batch.flush(ren);
+        text.draw(Font::Small, t, tx, cy - tl / 2, dim);
+        continue;
+      }
+      std::tm tm{};
+      localtime_r(&e.t, &tm);
+      char hm[8];
+      std::snprintf(hm, sizeof hm, "%02d:%02d", tm.tm_hour, tm.tm_min);
+      float tx = S(8);
+      tx += text.draw(Font::Small, hm, tx, y + (rh - tl) / 2, dim).w + S(8);
+      const float ty = y + (rh - nl) / 2;
+      if (!e.id.empty()) {  // the user id, short, like chat's: click to copy the whole one
+        const std::string sid = e.id.substr(0, 6);
+        const bool copied = log_copied == &e && now_ms - log_copied_t < 2500;
+        const float iw = text.measure(Font::Mono, sid).w;  // "Copied" is 6 too: the slot keeps its width
+        const FRect ir{tx - S(2), y + S(1), iw + S(4), rh - S(2)};
+        const bool ih = ir.y >= top - S(1) && hit(ir, L);
+        if (ih) {
+          batch.rrect(ir, S(3), ui(Rgba{0xff, 0xff, 0xff, 30}));
+          batch.flush(ren);
+          want_hand = true;
+        }
+        const float ml = text.line_height(Font::Mono);
+        text.draw(Font::Mono, copied ? "Copied" : sid, tx, y + (rh - ml) / 2,
+                  copied ? Rgba{0x8f, 0xd0, 0x8f, 255} : ih ? fg : dim);
+        if (ih && in.pressed && !in.consumed) {
+          in.consumed = true;
+          set_clipboard(e.id);
+          log_copied = &e;
+          log_copied_t = now_ms;
+        }
+        tx += iw + S(8);
+      }
+      auto nm = [](const std::string& n) { return n.empty() ? std::string("?") : n; };
+      const float gap = S(6);  // around names: a space glyph alone reads as touching
+      auto word = [&](Font f, std::string_view t, Rgba c) { tx += text.draw(f, t, tx, ty, c).w; };
+      switch (e.kind) {
+        case LogEntry::Join:
+          word(Font::Normal, "→", Rgba{0x6c, 0xd9, 0x7e, 255});
+          tx += gap;
+          word(Font::Bold, nm(e.name), e.color);
+          tx += gap;
+          word(Font::Normal, "joined", fg);
+          break;
+        case LogEntry::Leave:
+          word(Font::Normal, "←", Rgba{0xff, 0x8a, 0x80, 255});
+          tx += gap;
+          word(Font::Bold, nm(e.name), e.color);
+          tx += gap;
+          word(Font::Normal, "left", fg);
+          break;
+        case LogEntry::Name:
+          word(Font::Bold, nm(e.old_name), e.old_color);
+          tx += gap;
+          word(Font::Normal, "is now", fg);
+          tx += gap;
+          word(Font::Bold, nm(e.name), e.color);
+          break;
+        case LogEntry::Color: {
+          word(Font::Bold, nm(e.name), e.color);
+          tx += gap;
+          word(Font::Normal, "color", fg);
+          tx += gap;
+          const float sw = S(12), sy = y + (rh - sw) / 2;
+          batch.rrect({tx, sy, sw, sw}, S(2), e.old_color);
+          batch.flush(ren);
+          tx += sw + S(4);
+          tx += text.draw(Font::Normal, "→", tx, ty, fg).w + S(4);
+          batch.rrect({tx, sy, sw, sw}, S(2), e.color);
+          batch.flush(ren);
+          break;
+        }
+        default: break;
+      }
+    }
+    batch.flush(ren);
+    SDL_SetRenderClipRect(ren, nullptr);
+    if (content > vh + 1) {  // scrollbar (0 = at the newest)
+      const float bh = vh * vh / content;
+      const float by = top + (vh - bh) * (1 - sc.pos / std::max(1.f, content - vh));
+      batch.rrect({float(W) - S(5), by, S(3), bh}, S(1.5f), ui(Rgba{0xff, 0xff, 0xff, 60}));
+      batch.flush(ren);
+    }
+  }
+
+  // "⇥" on a floating window: into a sidebar (where it was docked before, else
+  // the primary, as a tab of its last group)
+  void dock_default(Pane p) {
+    if (where(p).d >= 0) {
+      show_docked(p);
+      close_float_of(p);
+      return;
+    }
+    const int ng = int(docks[0].groups.size());
+    dock_pane(p, 0, ng ? ng - 1 : -1, ng ? 0 : 2);
+  }
+  bool dock_button(const FRect& r, int L, float a = 1) {
+    const bool h = hit(r, L);
+    if (h) {
+      batch.rrect(r, S(4), ui(Rgba{0xff, 0xff, 0xff, uint8_t(30 * a)}));
+      batch.flush(ren);
+    }
+    const auto gs = text.measure(Font::Normal, "⇥");
+    text.draw(Font::Normal, "⇥", r.x + (r.w - gs.w) / 2, r.y + (r.h - gs.h) / 2,
+              with_alpha(h ? ui(kWhite) : ui(Rgba{0x99, 0x99, 0x99, 255}), a));
+    return clicked(r, L);
+  }
+
   // Everyone to draw, in list order, with their fade; those leaving stay where they were.
   std::vector<Shown> shown_participants() {
     if (!client.online()) fade_room.clear();
@@ -2808,6 +3171,39 @@ struct App::Impl {
 
   // Top right: the version, and a few live facts to fill the corner.
   float corner_w = 0, corner_h = 0;  // its size last frame (the names wrap before it)
+  // Like the site's #status: "<big number> people are playing", white bold
+  // text with the chat's shadow, no clicks. Placed in a corner of your choice
+  // (Settings → Room), clear of the bar, the names and the corner info.
+  bool player_count_shown() const { return prefs.player_count && client.online() && !client.participants().empty(); }
+  void draw_player_count() {
+    if (!player_count_shown()) return;
+    const size_t n = client.participants().size();
+    if (n == 0) return;
+    const std::string num = std::to_string(n);
+    const char* words = n == 1 ? "person is playing" : "people are playing";
+    const auto ns = text.measure(Font::Huge, num), ws = text.measure(Font::Bold, words);
+    const float w = ns.w + S(6) + ws.w, h = ns.h;
+    const int pos = prefs.player_count_pos;
+    const bool right = pos == 1 || pos == 3, top = pos >= 2;
+    float x = right ? float(W) - w - S(12) : S(12);
+    float y;
+    if (top) y = right ? corner_h + S(6) : top_inset() + S(6) + names_h * (names_anim.pos / 100) + S(14);
+    else {
+      y = float(H) - bottom_inset() - h - S(4) - (prefs.bar_top ? S(4) : 0);
+      if (!right && !chat_docked()) y -= S(24) + S(10);  // above the chat's message box
+    }
+    const float o = std::max(1.f, std::round(S(1)));
+    const Rgba sh = chat_shadow_for({});
+    // like the site: the words sit on the number's baseline; in a top corner their tops line up with its top
+    // instead (the space above capitals grows with the font: about a quarter of the line)
+    const float wy = top ? y + (ns.h - ws.h) * 0.24f : y + ns.h - ws.h - S(3);
+    if (text_shadow_k() > 0) {
+      text.draw(Font::Huge, num, x + o, y + o, sh, 0, true);
+      text.draw(Font::Bold, words, x + ns.w + S(6) + o, wy + o, sh, 0, true);
+    }
+    text.draw(Font::Huge, num, x, y, kWhite);
+    text.draw(Font::Bold, words, x + ns.w + S(6), wy, kWhite);
+  }
   void draw_corner_info() {
 #ifndef VIBEMPP_VERSION
 #define VIBEMPP_VERSION "dev"
@@ -2849,7 +3245,7 @@ struct App::Impl {
     float w = 0;
     for (const auto& l : lines) w = std::max(w, text.measure(Font::Small, l.t).w + (l.dot.a ? dot + S(5) : 0));
     const float right = float(W) - S(10);
-    float y = S(6);
+    float y = top_inset() + S(6);
     for (const auto& l : lines) {
       const float tw = text.measure(Font::Small, l.t).w;
       float x = right - tw;
@@ -2866,7 +3262,9 @@ struct App::Impl {
   }
 
   void draw_names() {
-    float x = S(8), y = S(6);  // like the site: 6 px from the top
+    // slides up off the top while People is docked, back down when it isn't (like chat)
+    const float slide = -(1 - names_anim.pos / 100) * (names_h + S(24));
+    float x = S(8), y = top_inset() + S(6);  // like the site: 6 px from the top (below the bar if it's there)
     const float hgt = text.line_height(Font::Bold) + S(6);
     const auto& cr = client.channel().crown;
     struct Item {
@@ -2875,6 +3273,7 @@ struct App::Impl {
       float a;
       bool ghost;
       const SiteImg* hat;
+      float hop;
     };
     std::vector<Item> items;
     for (const Shown& sh : shown_participants()) {
@@ -2888,30 +3287,18 @@ struct App::Impl {
       if (p.vanished) tagw += text.measure(Font::Small, "VANISH").w + S(8) + (tagw ? S(4) : 0);
       (void)crown;
       w += tagw ? tagw + S(4) : 0;
+      if (p.afk && prefs.afk_badges) w += text.measure(Font::Small, "AFK").w + S(8) + S(5);  // like the site: after the name
       // rows beside the corner info stop short of it
       const float lim = y < corner_h ? float(W) - corner_w - S(16) : float(W) - S(8);
       if (x + w > lim && x > S(8)) {
         x = S(8);
         y += hgt + S(12);  // room for the crown above the next row
       }
-      // the badge hops when its owner plays a note (like the site)
-      const uint32_t src = p.id == client.own_id() ? kOwnSrc : src_hash(p.id);
-      float hop = 0;
-      if (auto b = bounce_at.find(src); b != bounce_at.end() && !prefs.reduce_motion) {
-        // a pop: up in 50 ms (ease-out), back down over 350 ms (ease-in-out)
-        const double dt = now_ms - b->second;
-        constexpr double kUp = 50, kDown = 350;
-        if (dt >= 0 && dt < kUp) {
-          const float t = float(dt / kUp);
-          hop = S(6) * (1 - (1 - t) * (1 - t));
-        } else if (dt >= kUp && dt < kUp + kDown) {
-          const float t = float((dt - kUp) / kDown);
-          hop = S(6) * (1 - t * t * (3 - 2 * t));
-        }
-      }
-      items.push_back({{x, y - hop, w, hgt}, &p, sh.a, sh.ghost != nullptr, hat_of(sh)});
+      const float hop = badge_hop(p.id, now_ms);
+      items.push_back({{x, y - hop + slide, w, hgt}, &p, sh.a, sh.ghost != nullptr, hat_of(sh), hop});
       x += w + S(5);
     }
+    names_h = y + hgt - top_inset();
     if (!items.empty()) {
       FRect nb = items.front().r;
       for (auto& it : items) {
@@ -2940,7 +3327,7 @@ struct App::Impl {
         tx += ts.w + S(12);
       };
       if (p.has_tag) tag(p.tag_text, p.tag_color, kWhite);
-      if (p.vanished) tag("VANISH", {0x00, 0xff, 0xcc, 255}, kBlack);
+      if (p.vanished) tag("VANISH", {0x00, 0xff, 0xcc, 255}, kWhite);  // like the site: white text, as on other tags
       const bool crowned = !it.ghost && cr.present && cr.participant_id == p.id;
       if (crowned) {  // the crown sits on top of the badge
         draw_crown(it.r.x + S(4), it.r.y - S(6), 1, it.a);  // resting on the top edge of the badge
@@ -2955,9 +3342,16 @@ struct App::Impl {
       const Rgba tc = A((p.muted_notes || p.muted_chat) ? Rgba{0xff, 0x4a, 0x4a, 255} : kWhite);
       const auto ns = text.draw(Font::Normal, p.name.empty() ? "?" : p.name, tx, it.r.y + S(3), tc);
       (void)ns;
+      if (p.afk && prefs.afk_badges) {  // the site's AFK tag: translucent black, at the badge's right end
+        const auto as = text.measure(Font::Small, "AFK");
+        const FRect ab{it.r.x + it.r.w - as.w - S(8) - S(4), it.r.y + (it.r.h - as.h - S(2)) / 2, as.w + S(8), as.h + S(2)};
+        batch.rrect(ab, S(2), A({0, 0, 0, 64}));
+        batch.flush(ren);
+        text.draw(Font::Small, "AFK", ab.x + S(4), ab.y + S(1), A(kWhite));
+      }
       if (!it.ghost && p.id == client.own_id()) {  // like the site: a small "Me" centered on the badge's top edge
         const auto ms = text.measure(Font::Small, "Me");
-        const float mx = std::round(it.r.x + (it.r.w - ms.w) / 2), my = std::max(0.f, std::round(it.r.y - ms.h * 0.6f));
+        const float mx = std::round(it.r.x + (it.r.w - ms.w) / 2), my = std::max(slide, std::round(it.r.y + it.hop - ms.h * 0.6f)) - it.hop;  // hops with the badge
         text.draw(Font::Small, "Me", mx, my, A(kWhite));
       }
       if (!it.ghost && clicked(it.r, Base)) {
@@ -2965,13 +3359,33 @@ struct App::Impl {
           open_modal(Modal::UserSettings);  // like the site: your own name opens the name/color dialog
         } else {
           menu_participant = p.id;
-          menu_anchor = it.r;
+          menu_anchor = {it.r.x + view_off, it.r.y, it.r.w, it.r.h};
         }
       }
     }
   }
 
   void draw_participant_menu() {
+    if (menu_participant.empty()) return;
+    // window coordinates for the whole menu
+    batch.flush(ren);
+    SDL_Rect pvp{};
+    SDL_GetRenderViewport(ren, &pvp);
+    SDL_SetRenderViewport(ren, nullptr);
+    struct Restore {
+      Impl* d;
+      SDL_Rect vp;
+      int w;
+      float mx;
+      ~Restore() {
+        d->batch.flush(d->ren);
+        SDL_SetRenderViewport(d->ren, &vp);
+        d->W = w;
+        d->in.mx = mx;
+      }
+    } restore{this, pvp, W, in.mx};
+    W = full_W;
+    in.mx = raw_mx;
     std::optional<Text::NoShadow> light_ns;
     if (prefs.light_theme) light_ns.emplace(text);  // no #444 smear under dark text
     if (menu_participant.empty()) return;
@@ -3011,19 +3425,41 @@ struct App::Impl {
     float bw = std::max(S(160), std::max(text.measure(Font::Normal, p->name).w + S(18),
                                          text.measure(Font::Small, uid).w + copied_w));
     bw = std::min(bw, std::max(S(280), text.measure(Font::Small, uid).w + copied_w));
-    FRect box{menu_anchor.x, menu_anchor.y + menu_anchor.h + S(4) - (1 - appear(menu_open_t)) * S(10), bw + 2 * pad,
+    // directly below the participant's badge, centred on it, wherever it is
+    // (the names, a sidebar, a window): drawn over the whole window
+    FRect box{0, menu_anchor.y + menu_anchor.h + S(4) - (1 - appear(menu_open_t)) * S(10), bw + 2 * pad,
               head_h + float(items.size()) * rh + S(4)};
+    box.x = menu_anchor.x + menu_anchor.w / 2 - box.w / 2;
     box.x = std::clamp(box.x, S(4), std::max(S(4), float(W) - box.w - S(4)));
+    if (box.y + box.h > float(H) - bottom_inset() - S(4)) box.y = std::max(S(4), menu_anchor.y - box.h - S(4));  // no room below: above
     batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});  // shadow
     batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
     batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
     const Rgba pc = hex_or(p->color_hex, ui(Rgba{0x77, 0x77, 0x77, 255}));
-    batch.rrect({box.x + pad, box.y + pad + (name_h - S(10)) / 2, S(10), S(10)}, S(5), pc);
+    // the color dot: click to copy the color (it rings while hovered, green once copied)
+    const FRect dot{box.x + pad, box.y + pad + (name_h - S(10)) / 2, S(10), S(10)};
+    const FRect doth{dot.x - S(4), dot.y - S(4), dot.w + S(8), dot.h + S(8)};
+    const bool dh = !p->color_hex.empty() && hit(doth, Popup);
+    const std::string color_key = "color:" + p->color_hex;
+    const bool color_copied = now_ms - id_copied_t < 1500 && id_copied == color_key;
+    if (dh) want_hand = true;
+    if (dh || color_copied)
+      batch.rring({dot.x - S(3), dot.y - S(3), dot.w + S(6), dot.h + S(6)}, S(8), std::max(1.f, S(1.5f)),
+                  color_copied ? Rgba{0x8f, 0xd0, 0x8f, 255} : ui(Rgba{0xff, 0xff, 0xff, 170}));
+    batch.rrect(dot, S(5), pc);
+    if (dh && in.pressed) {
+      in.consumed = true;
+      set_clipboard(p->color_hex);
+      id_copied = color_key;
+      id_copied_t = now_ms;
+    }
     batch.rect(box.x + S(1), box.y + head_h - S(1), box.w - S(2), std::max(1.f, S(1)), ui(Rgba{0x3a, 0x3a, 0x3a, 255}));
     batch.flush(ren);
     SDL_Rect hclip{int(box.x), int(box.y), int(box.w - pad), int(head_h)};
     SDL_SetRenderClipRect(ren, &hclip);
-    text.draw(Font::Normal, p->name, box.x + pad + S(16), box.y + pad, ui(kWhite));
+    if (color_copied)  // in place of the name for a moment
+      text.draw(Font::Normal, p->color_hex + " copied ✓", box.x + pad + S(16), box.y + pad, {0x8f, 0xd0, 0x8f, 255});
+    else text.draw(Font::Normal, p->name, box.x + pad + S(16), box.y + pad, ui(kWhite));
     // the id: click to copy
     const auto us = text.measure(Font::Small, uid);
     FRect idr{box.x + pad - S(2), box.y + pad + name_h, us.w + S(4), id_h};
@@ -3328,6 +3764,45 @@ struct App::Impl {
     return chat_body_below(name_w, wrap_total) ? std::max(int(S(40)), wrap_total - int(S(10)))
                                                : wrap_total - int(name_w) - int(S(6));
   }
+  // ---- the Discord-like chat style ----
+  bool chat_discord() const { return prefs.chat_style == 1; }
+  float kAvatarCol() const { return S(40); }  // avatar column (the text starts after it)
+  // a message continues the one before it (no avatar/name): same sender, same
+  // kind (chat / the same DM), within 7 minutes, not a reply
+  bool chat_hidden(const ChatLine& l) const { return prefs.hide_spy_dms && l.dm && l.dm_others; }
+  static bool chat_grouped(const ChatLine& l, const ChatLine* older) {
+    if (!older || l.system || older->system || l.author_id.empty() || !l.reply_to.empty()) return false;
+    return l.author_id == older->author_id && l.dm == older->dm && l.dm_other_user_id == older->dm_other_user_id &&
+           l.t - older->t < 7 * 60 * 1000 && l.t >= older->t;
+  }
+  float chat_line_h_discord(const ChatLine& l, const ChatLine* older, int wrap_total) {
+    const bool g = chat_grouped(l, older);
+    const auto bs = chat_body(l, 0, 0, std::max(int(S(40)), wrap_total - int(kAvatarCol())), 1, false, false);
+    return (g ? 0 : text.line_height(Font::Normal)) + bs.h +
+           (l.reply_to.empty() ? 0 : text.line_height(Font::Small) + S(1)) + (g ? S(1) : S(10));
+  }
+  // the avatar: a circle in the sender's color with their initial
+  void draw_chat_avatar(const ChatLine& l, float x, float y, float d, float fade) {
+    Rgba c = l.system ? Rgba{0x55, 0x55, 0x5a, 255} : l.author_color;
+    c.a = uint8_t(255 * fade);
+    batch.rrect({x, y, d, d}, d / 2, c);
+    batch.flush(ren);
+    std::string ini = l.system ? "i" : l.author_name.empty() ? "?" : std::string();
+    if (ini.empty()) {  // the first character (a whole UTF-8 sequence), upper case if ASCII
+      size_t n = 1;
+      const auto b0 = uint8_t(l.author_name[0]);
+      if (b0 >= 0xF0) n = 4;
+      else if (b0 >= 0xE0) n = 3;
+      else if (b0 >= 0xC0) n = 2;
+      ini = l.author_name.substr(0, n);
+      if (n == 1) ini[0] = char(std::toupper(uint8_t(ini[0])));
+    }
+    const float lum = 0.299f * c.r + 0.587f * c.g + 0.114f * c.b;
+    Text::NoShadow ns(text);
+    const auto is = text.measure(Font::Bold, ini);
+    text.draw(Font::Bold, ini, x + (d - is.w) / 2, y + (d - is.h) / 2,
+              lum > 170 ? Rgba{0x10, 0x10, 0x10, uint8_t(230 * fade)} : Rgba{0xff, 0xff, 0xff, uint8_t(255 * fade)});
+  }
   float chat_line_h(const ChatLine& l, int wrap_total) {
     auto ns = chat_name_size(l);
     ns.w += chat_prefix_w(l);
@@ -3469,7 +3944,7 @@ struct App::Impl {
         }
       }
       if (hov && !copied) {
-        batch.rrect(ir, S(3), {0xff, 0xff, 0xff, 40});
+        batch.rrect(ir, S(3), id_c.r < 0x80 ? Rgba{0, 0, 0, 30} : Rgba{0xff, 0xff, 0xff, 40});  // dark text: a dark box
         batch.flush(ren);
       }
       text.draw(Font::Mono, copied ? "Copied" : id, x + w, y_mono, id_c, 0, shadow);
@@ -3478,51 +3953,1760 @@ struct App::Impl {
     return w;
   }
 
-  // Sidebar width limits: room for chat, and for the piano beside it.
-  float sidebar_width(float want) const {
-    const float lo = S(180), hi = std::max(lo, std::min(float(full_W) * 0.6f, float(full_W) - S(320)));
+  // ------------------------------------------------------------------ docks
+  // Two sidebars, like VS Code's: the primary on the left and the secondary on
+  // the right. Each holds groups stacked top to bottom; a group shows one of
+  // its panels at a time, picked by its tabs. Drag a tab (or a floating
+  // window's title) onto a group to add it there, onto a group's top or bottom
+  // edge to split, onto a window edge to dock it on that side, or out over the
+  // room to float it again. A panel that isn't docked works as before (chat
+  // over the piano, the room list popup, the dialogs).
+
+  // Sidebar width limits: room for its panels, and for the piano beside them.
+  float sidebar_width(float want, float other = 0) const {
+    const float lo = S(180), hi = std::max(lo, std::min(float(full_W) * 0.6f, float(full_W) - S(320) - other));
     return std::clamp(want, lo, hi);
   }
+  float dock_target(int d) const {
+    const float t0 = docks[0].open ? sidebar_width(float(full_W) * docks[0].frac) : 0.f;
+    if (d == 0) return t0;
+    return docks[1].open ? sidebar_width(float(full_W) * docks[1].frac, t0) : 0.f;
+  }
 
-  // The sidebar's right edge: drag to resize, double-click for the default width.
-  void sidebar_resize_handle() {
-    const float edge = view_off;
-    const bool over = std::fabs(raw_mx - edge) <= S(5) && in.my >= 0 && top_layer == Base;
+  bool is_staff() const {
+    if (!client.online()) return false;
+    for (const char* p : {"clearChat", "chownAnywhere", "vanish", "siteBan", "chsetAnywhere", "usersetOthers"})
+      if (client.has_permission(p)) return true;
+    return false;
+  }
+  // Admin only for staff (hidden otherwise, wherever it's docked); MIDI where there is MIDI
+  // the dialogs that can also be panels
+  static Modal modal_of(Pane p) {
+    return p == Pane::NewRoom ? Modal::NewRoom : p == Pane::Profile ? Modal::UserSettings
+                             : p == Pane::SiteBan ? Modal::SiteBan : Modal::None;
+  }
+  static Pane pane_of(Modal m) {
+    return m == Modal::NewRoom ? Pane::NewRoom : m == Modal::UserSettings ? Pane::Profile
+         : m == Modal::SiteBan ? Pane::SiteBan : m == Modal::Settings ? Pane::Settings
+         : m == Modal::RoomSettings ? Pane::RoomSettings : Pane::Count;
+  }
+  bool pane_allowed(Pane p) const {
+    if (p == Pane::Admin) return is_staff();
+    if (p == Pane::Midi) return midi.available();
+    if (p == Pane::SiteBan) return client.online() && client.has_permission("siteBan");
+    return true;
+  }
+  Pane group_active(const DockGroup& g) const {
+    if (g.active >= 0 && g.active < int(g.tabs.size()) && pane_allowed(g.tabs[size_t(g.active)]))
+      return g.tabs[size_t(g.active)];
+    for (Pane p : g.tabs)
+      if (pane_allowed(p)) return p;
+    return Pane::Count;
+  }
+  struct Where {
+    int d = -1, g = -1, t = -1;
+  };
+  Where where(Pane p) const {
+    for (int d = 0; d < 2; d++)
+      for (int g = 0; g < int(docks[d].groups.size()); g++)
+        for (int t = 0; t < int(docks[d].groups[size_t(g)].tabs.size()); t++)
+          if (docks[d].groups[size_t(g)].tabs[size_t(t)] == p) return {d, g, t};
+    return {};
+  }
+  // docked in an open sidebar (shown, or behind another tab of its group)
+  // in an open sidebar (shown, or behind another tab of its group), or a free window
+  bool docked(Pane p) const {
+    if (win_of(p) >= 0) return pane_allowed(p);
+    const Where w = where(p);
+    return w.d >= 0 && docks[w.d].open && pane_allowed(p);
+  }
+  // on screen: a free window, or the active tab of its group with its sidebar open
+  bool pane_shown(Pane p) const {
+    if (win_of(p) >= 0) return pane_allowed(p);
+    const Where w = where(p);
+    return w.d >= 0 && docks[w.d].open && group_active(docks[w.d].groups[size_t(w.g)]) == p;
+  }
+  int win_of(Pane p) const {
+    for (int i = 0; i < int(wins.size()); i++)
+      if (wins[size_t(i)].p == p) return i;
+    return -1;
+  }
+  bool chat_docked() const { return docked(Pane::Chat); }
+  // the ⋯ menu and the bar: a panel that's showing closes (a window; or its
+  // sidebar, like VS Code's views), else it opens
+  // Closing a docked panel that shares its sidebar takes out just that panel;
+  // its spot is remembered so opening it again puts it back there.
+  struct PaneHome {
+    int d = -1, g = -1;
+    bool own_group = false;  // it was alone in its group (comes back as a group again)
+  };
+  PaneHome pane_home[kPanes];
+  void toggle_pane(Pane p) {
+    if (const int wi = win_of(p); wi >= 0) {
+      win_close(wi);
+      return;
+    }
+    if (pane_shown(p)) {
+      const Where w = where(p);
+      Dock& D = docks[w.d];
+      int others = 0;
+      for (const DockGroup& gr : D.groups)
+        for (Pane q : gr.tabs)
+          if (q != p && pane_allowed(q)) others++;
+      if (others == 0) {  // the sidebar's only panel: hide the sidebar
+        D.open = false;
+        dock_save();
+        return;
+      }
+      pane_home[int(p)] = {w.d, w.g, D.groups[size_t(w.g)].tabs.size() == 1};
+      undock_pane(p, false);
+      return;
+    }
+    if (const PaneHome h = pane_home[int(p)]; h.d >= 0 && where(p).d < 0) {  // back where it was
+      pane_home[int(p)] = {};
+      const int ng = int(docks[h.d].groups.size());
+      if (ng == 0) dock_pane(p, h.d, -1, 2);
+      else if (h.own_group) dock_pane(p, h.d, std::min(h.g, ng - 1), h.g < ng ? 1 : 2);
+      else dock_pane(p, h.d, std::min(h.g, ng - 1), 0);
+      return;
+    }
+    open_pane(p);
+  }
+
+  void dock_save() {
+    for (int d = 0; d < 2; d++) {
+      std::string s, h;
+      for (const DockGroup& g : docks[d].groups) {
+        if (!s.empty()) s += ';', h += ',';
+        for (size_t t = 0; t < g.tabs.size(); t++) {
+          if (t) s += ',';
+          s += kPaneKey[int(g.tabs[t])];
+          if (int(t) == g.active) s += '*';
+        }
+        h += std::to_string(g.frac);
+      }
+      const std::string k = "dock" + std::to_string(d);
+      cfg.set(k, s.empty() ? "-" : s);
+      cfg.set(k + "_h", h);
+      cfg.set(k + "_open", docks[d].open ? "1" : "0");
+      cfg.set(k + "_w", std::to_string(docks[d].frac));
+    }
+  }
+  void dock_load() {
+    auto split = [](const std::string& s, char c) {
+      std::vector<std::string> out;
+      size_t i = 0;
+      while (i <= s.size()) {
+        const size_t j = std::min(s.find(c, i), s.size());
+        if (j > i) out.push_back(s.substr(i, j - i));
+        i = j + 1;
+      }
+      return out;
+    };
+    bool seen[kPanes] = {};
+    for (int d = 0; d < 2; d++) {
+      Dock& D = docks[d];
+      D.groups.clear();
+      const std::string k = "dock" + std::to_string(d);
+      std::string s = cfg.get(k);
+      if (s.empty() && d == 0) {  // before docks: chat was the only sidebar
+        s = "chat";
+        D.open = cfg.get("chat_sidebar") == "1";
+        if (float f = cfg.get_float("chat_sidebar_w", kDockDefault); f > 0.02f && f < 0.95f) D.frac = f;
+      } else {
+        D.open = cfg.get(k + "_open") == "1";
+        if (float f = cfg.get_float(k + "_w", kDockDefault); f > 0.02f && f < 0.95f) D.frac = f;
+      }
+      const auto hs = split(cfg.get(k + "_h"), ',');
+      for (const std::string& gs : split(s, ';')) {
+        DockGroup g;
+        for (std::string ts : split(gs, ',')) {
+          const bool act = !ts.empty() && ts.back() == '*';
+          if (act) ts.pop_back();
+          for (int p = 0; p < kPanes; p++)
+            if (ts == kPaneKey[p] && !seen[p]) {
+              seen[p] = true;
+              if (act) g.active = int(g.tabs.size());
+              g.tabs.push_back(Pane(p));
+            }
+        }
+        if (g.tabs.empty()) continue;
+        const size_t gi = D.groups.size();
+        g.frac = gi < hs.size() ? std::max(0.05f, float(std::atof(hs[gi].c_str()))) : 1.f;
+        D.groups.push_back(std::move(g));
+      }
+      dock_normalize(D);
+    }
+  }
+  static void dock_normalize(Dock& D) {
+    std::erase_if(D.groups, [](const DockGroup& g) { return g.tabs.empty(); });
+    float sum = 0;
+    for (auto& g : D.groups) sum += g.frac;
+    for (auto& g : D.groups) {
+      g.frac = sum > 0 ? g.frac / sum : 1.f / float(D.groups.size());
+      g.active = std::clamp(g.active, 0, int(g.tabs.size()) - 1);
+    }
+  }
+  // Puts p into dock d: as a tab of group g (mode 0), or as a new group before
+  // (1) or after (2) group g; g < 0 adds a group at the end.
+  void dock_pane(Pane p, int d, int g, int mode) {
+    if (std::erase_if(wins, [&](const FreeWin& w) { return w.p == p; })) wins_save();
+    std::erase_if(wins_closing, [&](const FreeWin& w) { return w.p == p; });
+    const bool had[2] = {!docks[0].groups.empty(), !docks[1].groups.empty()};
+    for (auto& D : docks)
+      for (auto& gr : D.groups) {
+        auto it = std::find(gr.tabs.begin(), gr.tabs.end(), p);
+        if (it == gr.tabs.end()) continue;
+        const int i = int(it - gr.tabs.begin());
+        gr.tabs.erase(it);
+        if (gr.active > i || gr.active >= int(gr.tabs.size())) gr.active = std::max(0, gr.active - 1);
+      }
+    Dock& D = docks[d];
+    if (mode == 0 && g >= 0 && g < int(D.groups.size())) {
+      auto& gr = D.groups[size_t(g)];
+      gr.tabs.push_back(p);
+      gr.active = int(gr.tabs.size()) - 1;
+    } else {
+      // a new group takes an even share; the others give it up in proportion
+      size_t live = 0;
+      for (auto& gr : D.groups) live += !gr.tabs.empty();
+      const float f = 1.f / float(live + 1);
+      for (auto& gr : D.groups) gr.frac *= 1 - f;
+      DockGroup ng;
+      ng.tabs = {p};
+      ng.frac = f;
+      const int at = g < 0 ? int(D.groups.size()) : std::clamp(mode == 1 ? g : g + 1, 0, int(D.groups.size()));
+      D.groups.insert(D.groups.begin() + at, std::move(ng));
+    }
+    for (auto& DD : docks) dock_normalize(DD);
+    for (int i = 0; i < 2; i++)  // the panel left a sidebar empty: it closes
+      if (had[i] && docks[i].groups.empty()) docks[i].open = false;
+    D.open = true;
+    close_float_of(p);
+    dock_save();
+  }
+  // Takes p out of the sidebars; it floats again (shown right away if `show`).
+  void undock_pane(Pane p, bool show = true) {
+    for (auto& D : docks) {
+      const bool had = !D.groups.empty();
+      for (auto& gr : D.groups) std::erase(gr.tabs, p);
+      dock_normalize(D);
+      if (had && D.groups.empty()) D.open = false;  // nothing left in it: it closes
+    }
+    dock_save();
+    if (show) show_float(p);
+  }
+  // the floating form of a pane goes away once it's docked
+  void close_float_of(Pane p) {
+    switch (p) {
+      case Pane::Chat:
+        if (focus == &chat_input) set_focus(nullptr);
+        break;
+      case Pane::Rooms:
+        if (room_list_open) {
+          room_list_open = false;
+        }
+        break;
+      case Pane::Midi:
+        for (auto& n : notices)
+          if (n.midi) n.expires = std::min(n.expires, now_ms);
+        break;
+      case Pane::Settings:
+        if (modal == Modal::Settings) modal = Modal::None;
+        break;
+      case Pane::RoomSettings:
+        if (modal == Modal::RoomSettings) modal = Modal::None;
+        break;
+      case Pane::NewRoom:
+      case Pane::Profile:
+      case Pane::SiteBan:  // the dialog closes; what was typed in it stays
+        if (modal == modal_of(p)) modal = Modal::None;
+        break;
+      default:
+        if (float_pane == p) float_pane = Pane::Count;
+        break;
+    }
+  }
+  // the floating form: what the buttons open when the pane isn't docked
+  void show_float(Pane p) {
+    switch (p) {
+      case Pane::Chat:
+        if (room_chat_on()) set_focus(&chat_input);
+        break;
+      case Pane::Rooms:
+        if (!client.online()) break;
+        room_list_open = true;
+        room_sc.reset();
+        break;
+      case Pane::Midi:
+        midi.refresh();
+        show_midi(true);
+        break;
+      case Pane::Settings: open_modal(Modal::Settings); break;
+      case Pane::RoomSettings: open_modal(Modal::RoomSettings); break;
+      case Pane::NewRoom:
+      case Pane::Profile:
+      case Pane::SiteBan:  // back to the dialog, keeping what was typed
+        modal = modal_of(p);
+        modal_open_t = now_ms;
+        break;
+      default: {  // People, Admin, Log: a free window over the room's right side
+        const FRect d = win_default(p, 0, 0);
+        win_place(p, {float(full_W) - view_r - d.w - S(12), float(H) - bottom_inset() - S(8) - d.h, d.w, d.h});
+        break;
+      }
+    }
+  }
+  // Brings a docked pane into view (opens its sidebar, picks its tab).
+  // False when it isn't docked.
+  bool show_docked(Pane p) {
+    if (const int wi = win_of(p); wi >= 0) {  // a free window: to the front
+      if (!pane_allowed(p)) return false;
+      std::rotate(wins.begin() + wi, wins.begin() + wi + 1, wins.end());
+      return true;
+    }
+    const Where w = where(p);
+    if (w.d < 0 || !pane_allowed(p)) return false;
+    docks[w.d].open = true;
+    docks[w.d].groups[size_t(w.g)].active = w.t;
+    dock_save();
+    return true;
+  }
+  void open_pane(Pane p) {
+    if (!show_docked(p)) show_float(p);
+  }
+  void toggle_dock(int d) {
+    docks[d].open = !docks[d].open;
+    chat_sc.reset();
+    dock_save();
+  }
+
+  // Draws f() with the view moved to r (window coordinates): W, H and the mouse
+  // are those of the rectangle, so widgets laid out from (0, 0) land inside it.
+  float pane_ox = 0, pane_oy = 0;  // where the current pane is, in window coordinates
+  // scroll > 0 / content_h: the contents are taller than r and moved up by
+  // `scroll` (clipped to r). The mouse only reaches them inside r.
+  template <class F>
+  void in_pane(const FRect& r, F&& f, float scroll = 0, float content_h = 0) {
+    batch.flush(ren);
+    const int sw = W, sh = H;
+    const float smx = in.mx, smy = in.my, sox = pane_ox, soy = pane_oy;
+    SDL_Rect pvp{}, pclip{};
+    SDL_GetRenderViewport(ren, &pvp);
+    const bool had_clip = SDL_RenderClipEnabled(ren);
+    SDL_GetRenderClipRect(ren, &pclip);
+    const float ch = std::max(r.h, content_h);
+    const SDL_Rect vp{int(r.x), int(r.y - scroll), std::max(1, int(r.w)), std::max(1, int(ch))};
+    SDL_SetRenderClipRect(ren, nullptr);
+    SDL_SetRenderViewport(ren, &vp);
+    const SDL_Rect local{0, int(scroll), vp.w, std::max(1, int(r.h))};
+    if (content_h > r.h) SDL_SetRenderClipRect(ren, &local);
+    W = vp.w;
+    H = vp.h;
+    pane_ox = float(vp.x);
+    pane_oy = float(vp.y);
+    const bool inside = raw_mx >= r.x && raw_mx < r.x + r.w && smy >= r.y && smy < r.y + r.h;
+    in.mx = inside ? raw_mx - pane_ox : -1e9f;
+    in.my = inside ? smy - pane_oy : -1e9f;
+    f();
+    batch.flush(ren);
+    SDL_SetRenderClipRect(ren, nullptr);
+    SDL_SetRenderViewport(ren, &pvp);
+    SDL_SetRenderClipRect(ren, had_clip ? &pclip : nullptr);
+    W = sw;
+    H = sh;
+    in.mx = smx;
+    in.my = smy;
+    pane_ox = sox;
+    pane_oy = soy;
+  }
+  // a rectangle in the current pane, in the main view's coordinates (for popups)
+  FRect to_main(const FRect& r) const { return {r.x + pane_ox - view_off, r.y + pane_oy, r.w, r.h}; }
+
+  // A sidebar's inner edge: drag to resize, double-click for the default width.
+  void dock_edge(int d) {
+    Dock& D = docks[d];
+    const float edge = d == 0 ? view_off : float(full_W) - view_r;
+    const bool over = std::fabs(raw_mx - edge) <= S(5) && in.my >= 0 && top_layer == Base && !pdrag.active;
     if (over && in.pressed && !in.consumed) {
       in.consumed = true;
-      if (now_ms - sidebar_edge_click_t < 350) {
-        sidebar_frac = kSidebarDefault;
-        sidebar_edge_click_t = -1e9;
+      if (now_ms - D.edge_click_t < 350) {
+        D.frac = kDockDefault;
+        D.edge_click_t = -1e9;
+        dock_save();
       } else {
-        sidebar_drag = true;
-        sidebar_edge_click_t = now_ms;
+        D.drag = true;
+        D.edge_click_t = now_ms;
       }
     }
-    if (sidebar_drag) {
+    if (D.drag) {
       if (!in.held) {
-        sidebar_drag = false;
-        cfg.set("chat_sidebar_w", std::to_string(sidebar_frac));
+        D.drag = false;
+        dock_save();
       } else if (full_W > 0) {
-        sidebar_frac = sidebar_width(raw_mx) / float(full_W);
+        const float want = d == 0 ? raw_mx : float(full_W) - raw_mx;
+        D.frac = sidebar_width(want, d == 1 ? view_off : 0.f) / float(full_W);
       }
     }
-    if (over || sidebar_drag) want_resize = true;
-    // the edge: a faint line, brighter with a grip while hovered or dragged
+    if (over || D.drag) want_resize = true;
     const float t = std::max(1.f, S(1));
-    if (over || sidebar_drag) {
-      batch.rect(edge - S(1.5f), 0, S(3), float(H), acc(uint8_t(sidebar_drag ? 220 : 150)));
+    if (over || D.drag) {
+      batch.rect(edge - S(1.5f), 0, S(3), float(H), acc(uint8_t(D.drag ? 220 : 150)));
       for (int i = -1; i <= 1; i++)
         batch.rrect({edge - S(2), float(H) / 2 + float(i) * S(7) - S(2), S(4), S(4)}, S(2), kWhite);
     } else {
-      batch.rect(edge - t, 0, t, float(H), {0xff, 0xff, 0xff, 40});
+      batch.rect(d == 0 ? edge - t : edge, 0, t, float(H), {0xff, 0xff, 0xff, 40});
     }
     batch.flush(ren);
   }
 
-  void set_chat_sidebar(bool on) {
-    chat_sidebar = on;
-    cfg.set("chat_sidebar", on ? "1" : "0");
-    chat_sc.reset();
+  // drop targets found while dragging a pane (window coordinates)
+  struct DropTarget {
+    int d = -1, g = -1, mode = 0;  // as dock_pane(); d < 0: float
+    FRect show;                    // the highlight
+  };
+  struct GroupRect {
+    int d, g;
+    FRect r;       // the whole group
+    float tab_h;   // its tab strip
+  };
+  std::vector<GroupRect> group_rects;  // laid out this frame, for drops
+
+  void draw_docks(double now) {
+    group_rects.clear();
+    div_hits_next.clear();
+    const float save_mx = in.mx;
+    in.mx = raw_mx;
+    for (int d = 0; d < 2; d++) {
+      const float w = d == 0 ? view_off : view_r;
+      if (w < 1) continue;
+      const float x0 = d == 0 ? 0.f : float(full_W) - view_r;
+      const SDL_Rect sc{int(x0), 0, int(std::ceil(w)), H};
+      SDL_SetRenderClipRect(ren, &sc);
+      batch.rect(x0, 0, w, float(H), room_color2());  // beyond the gradient's edge
+      batch.flush(ren);
+      draw_background(view_off);  // the room's gradient carries on under the sidebar
+      const FRect panel{x0 + S(4), S(4), std::max(S(20), w - S(8)), float(H) - S(8)};
+      batch.rrect({panel.x + S(2), panel.y + S(4), panel.w, panel.h}, S(10), {0, 0, 0, 60});  // shadow
+      batch.rrect(panel, S(10), ui(Rgba{0x1c, 0x1c, 0x1e, 150}));
+      batch.rring(panel, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 34}));
+      batch.flush(ren);
+      SDL_SetRenderClipRect(ren, nullptr);
+      dock_edge(d);  // before the panels, so the edge gets the click first
+      SDL_SetRenderClipRect(ren, &sc);
+      draw_dock_groups(d, panel, now);
+      SDL_SetRenderClipRect(ren, nullptr);
+      if (modal_alpha > 0) {
+        batch.rect(x0, 0, w, float(H), {0, 0, 0, uint8_t(120 * modal_alpha)});
+        batch.flush(ren);
+      }
+    }
+    in.mx = save_mx;
+    div_hits.swap(div_hits_next);
+  }
+
+  // Resize handles take the press before anything under or near them: run
+  // first in the frame, with last frame's layout. While a resize is being
+  // dragged nothing else hovers or takes clicks.
+  struct DivHit {
+    int d, i, ga, gb;
+    FRect r;  // window coordinates
+  };
+  std::vector<DivHit> div_hits, div_hits_next;
+  FRect room_edge_r{};  // the room list's top edge (main-view coordinates); w 0: none
+  void resize_prepass() {
+    if (in.pressed && !in.consumed) {
+      const float my = in.my;
+      if (top_layer == Base && !pdrag.active) {
+        for (int d = 0; d < 2 && !in.consumed; d++) {
+          const float w = d == 0 ? view_off : view_r;
+          if (w < 1) continue;
+          const float edge = d == 0 ? view_off : float(full_W) - view_r;
+          if (std::fabs(raw_mx - edge) > S(5) || my < 0) continue;
+          Dock& D = docks[d];
+          in.consumed = true;
+          if (now_ms - D.edge_click_t < 350) {  // double-click: the default width
+            D.frac = kDockDefault;
+            D.edge_click_t = -1e9;
+            dock_save();
+          } else {
+            D.drag = true;
+            D.edge_click_t = now_ms;
+          }
+        }
+        for (const DivHit& h : div_hits) {
+          if (in.consumed || !h.r.contains(raw_mx, my)) continue;
+          Dock& D = docks[h.d];
+          if (h.ga >= int(D.groups.size()) || h.gb >= int(D.groups.size())) continue;
+          in.consumed = true;
+          D.div_drag = h.i;
+          D.div_y0 = my;
+          D.div_f0 = D.groups[size_t(h.ga)].frac;
+          D.div_f1 = D.groups[size_t(h.gb)].frac;
+        }
+      }
+      if (!in.consumed && top_layer <= Popup && room_list_open && room_k >= 1 && room_edge_r.w > 0 &&
+          room_edge_r.contains(raw_mx - view_off, my)) {
+        in.consumed = true;
+        if (now_ms - room_edge_click_t < 350) {  // double-click: fit the rooms again
+          room_list_h = 0;
+          room_edge_click_t = -1e9;
+          cfg.set("room_list_h", "0");
+          if (opt.persist) cfg.save();
+        } else {
+          room_drag = true;
+          room_drag_y0 = my;
+          room_drag_h0 = room_list_full_h;
+          room_edge_click_t = now_ms;
+        }
+      }
+    }
+    // a resize in progress: nothing else reacts to the mouse
+    if (docks[0].drag || docks[1].drag || docks[0].div_drag >= 0 || docks[1].div_drag >= 0 || room_drag)
+      in.consumed = true;
+  }
+
+  void draw_dock_groups(int d, const FRect& panel, double now) {
+    Dock& D = docks[d];
+    std::vector<int> live;  // groups with something to show
+    for (int g = 0; g < int(D.groups.size()); g++)
+      if (group_active(D.groups[size_t(g)]) != Pane::Count) live.push_back(g);
+    if (live.empty()) {
+      const char* hint = "Drag a panel here";
+      const auto hs = text.measure(Font::Normal, hint);
+      text.draw(Font::Normal, hint, panel.x + (panel.w - hs.w) / 2, panel.y + panel.h / 2 - hs.h / 2,
+                ui(Rgba{0x99, 0x99, 0x99, 255}));
+      group_rects.push_back({d, -1, panel, 0});
+      return;
+    }
+    const float div = S(6), tab_h = S(28), min_h = tab_h + S(40);
+    float sum = 0;
+    for (int g : live) sum += D.groups[size_t(g)].frac;
+    const float avail = panel.h - div * float(live.size() - 1);
+    // the divider being dragged moves the share between the groups on each side
+    if (D.div_drag >= 0) {
+      if (!in.held || D.div_drag + 1 >= int(live.size())) {
+        D.div_drag = -1;
+        dock_save();
+      } else {
+        DockGroup& a = D.groups[size_t(live[size_t(D.div_drag)])];
+        DockGroup& b = D.groups[size_t(live[size_t(D.div_drag) + 1])];
+        const float both = (D.div_f0 + D.div_f1) / sum * avail;
+        const float ha = std::clamp(D.div_f0 / sum * avail + (in.my - D.div_y0), min_h, std::max(min_h, both - min_h));
+        a.frac = ha / avail * sum;
+        b.frac = (D.div_f0 + D.div_f1) - a.frac;
+      }
+    }
+    float y = panel.y;
+    for (size_t i = 0; i < live.size(); i++) {
+      DockGroup& G = D.groups[size_t(live[i])];
+      const float gh = i + 1 == live.size() ? panel.y + panel.h - y : std::round(G.frac / sum * avail);
+      const FRect gr{panel.x, y, panel.w, gh};
+      group_rects.push_back({d, live[i], gr, tab_h});
+      draw_group(d, live[i], gr, tab_h, now);
+      y += gh;
+      if (i + 1 < live.size()) {  // the divider: a line; drag it to share the height
+        const FRect dv{panel.x, y, panel.w, div};
+        div_hits_next.push_back({d, int(i), live[i], live[i + 1], dv});
+        const bool over = !pdrag.active && hit(dv, Base);
+        if (over || D.div_drag == int(i)) want_resize_ns = true;
+        if (over && in.pressed) {
+          in.consumed = true;
+          D.div_drag = int(i);
+          D.div_y0 = in.my;
+          D.div_f0 = G.frac;
+          D.div_f1 = D.groups[size_t(live[i + 1])].frac;
+        }
+        batch.rect(panel.x + S(8), y + div / 2 - std::max(0.5f, S(0.5f)), panel.w - S(16), std::max(1.f, S(1)),
+                   over || D.div_drag == int(i) ? acc(200) : ui(Rgba{0xff, 0xff, 0xff, 30}));
+        batch.flush(ren);
+        y += div;
+      }
+    }
+  }
+
+  void draw_group(int d, int g, const FRect& gr, float tab_h, double now) {
+    DockGroup& G = docks[d].groups[size_t(g)];
+    const Pane act = group_active(G);
+    // tabs: the panels' names; the shown one lit, with the accent under it
+    std::vector<std::pair<int, FRect>> tabs;
+    float tw_sum = 0;
+    for (int t = 0; t < int(G.tabs.size()); t++)
+      if (pane_allowed(G.tabs[size_t(t)])) tw_sum += text.measure(Font::Normal, kPaneTitle[int(G.tabs[size_t(t)])]).w + S(20);
+    const float strip_w = gr.w - S(12) - S(26);  // room for the float button
+    const float squeeze = tw_sum > strip_w ? strip_w / tw_sum : 1.f;
+    float tx = gr.x + S(6);
+    for (int t = 0; t < int(G.tabs.size()); t++) {
+      const Pane p = G.tabs[size_t(t)];
+      if (!pane_allowed(p)) continue;
+      const float w = (text.measure(Font::Normal, kPaneTitle[int(p)]).w + S(20)) * squeeze;
+      tabs.push_back({t, {tx, gr.y + S(3), w, tab_h - S(4)}});
+      tx += w;
+    }
+    for (auto& [t, r] : tabs) {
+      const Pane p = G.tabs[size_t(t)];
+      const bool on = p == act, h = !pdrag.active && hit(r, Base);
+      const float hk = hover_k(r, h, 21);
+      if (on) batch.rrect(r, S(5), ui(Rgba{0xff, 0xff, 0xff, 26}));
+      else if (hk > 0) batch.rrect(r, S(5), ui(Rgba{0xff, 0xff, 0xff, uint8_t(16 * hk)}));
+      if (on) batch.rect(r.x + S(8), r.y + r.h - S(2), r.w - S(16), S(2), acc(230));
+      batch.flush(ren);
+      const SDL_Rect tc{int(r.x), int(r.y), int(r.w), int(r.h)};
+      SDL_Rect prev;
+      SDL_GetRenderClipRect(ren, &prev);
+      SDL_SetRenderClipRect(ren, &tc);
+      const auto ts = text.measure(on ? Font::Bold : Font::Normal, kPaneTitle[int(p)]);
+      text.draw(on ? Font::Bold : Font::Normal, kPaneTitle[int(p)], r.x + std::max(S(4), (r.w - ts.w) / 2),
+                r.y + (r.h - ts.h) / 2, on ? ui(kWhite) : ui(Rgba{0xaa, 0xaa, 0xaa, 255}));
+      SDL_SetRenderClipRect(ren, &prev);
+      if (h && in.pressed) {  // pick it; moving while held starts a drag
+        in.consumed = true;
+        G.active = t;
+        dock_save();
+        pdrag = {true, false, p, raw_mx, in.my};
+      }
+    }
+    // float: out of the sidebar, back to its own window
+    if (act != Pane::Count) {
+      const FRect fb{gr.x + gr.w - S(28), gr.y + S(4), S(22), tab_h - S(6)};
+      const bool fh = !pdrag.active && hit(fb, Base);
+      if (fh) {
+        batch.rrect(fb, S(4), ui(Rgba{0xff, 0xff, 0xff, 30}));
+        batch.flush(ren);
+      }
+      const char* fl = "⇱";
+      const auto fs = text.measure(Font::Normal, fl);
+      text.draw(Font::Normal, fl, fb.x + (fb.w - fs.w) / 2, fb.y + (fb.h - fs.h) / 2,
+                fh ? ui(kWhite) : ui(Rgba{0x88, 0x88, 0x88, 255}));
+      if (fh && in.pressed) {  // out as a free window beside the sidebar
+        in.consumed = true;
+        const FRect dr = win_default(act, 0, 0);
+        const float wx = d == 0 ? view_off + S(16) : float(full_W) - view_r - dr.w - S(16);
+        win_place(act, {wx, std::max(S(8), gr.y), dr.w, dr.h});
+        return;
+      }
+    }
+    batch.rect(gr.x + S(6), gr.y + tab_h, gr.w - S(12), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 22}));
+    batch.flush(ren);
+    if (act == Pane::Count) return;
+    draw_pane_rect(act, {gr.x, gr.y + tab_h + S(1), gr.w, gr.h - tab_h - S(1)}, now);
+  }
+
+  // a pane's contents in `body` (window coordinates)
+  void draw_pane_rect(Pane act, const FRect& body, double now) {
+    // panels without their own scrolling scroll as a whole when they don't fit
+    const bool own_scroll = act == Pane::Chat || act == Pane::Rooms || act == Pane::People || act == Pane::Midi ||
+                            act == Pane::Settings || act == Pane::Log;
+    if (own_scroll) {
+      in_pane(body, [&] { draw_pane_body(act, now); });
+      return;
+    }
+    const float ch = std::max(body.h, pane_content_h[int(act)]);
+    Smooth& sc = pane_sc[int(act)];
+    if (in.wheel != 0 && body.contains(raw_mx, in.my)) sc.target -= in.wheel * S(60);
+    sc.target = std::clamp(sc.target, 0.f, ch - body.h);
+    sc.step(anim_dt);
+    in_pane(body, [&] { draw_pane_body(act, now); }, sc.pos, ch);
+    if (ch > body.h + 1) {  // scrollbar
+      const float bh = body.h * body.h / ch;
+      const float by = body.y + (body.h - bh) * (sc.pos / std::max(1.f, ch - body.h));
+      batch.rrect({body.x + body.w - S(6), by, S(3), bh}, S(1.5f), ui(Rgba{0xff, 0xff, 0xff, 60}));
+      batch.flush(ren);
+    }
+  }
+
+  // ---- free windows ----
+  // a pane's usual window size, its title under (mx, my)
+  FRect win_default(Pane p, float mx, float my) const {
+    float w = 340, h = 380;
+    switch (p) {
+      case Pane::Chat: w = 380, h = 440; break;
+      case Pane::Rooms: w = 320, h = 400; break;
+      case Pane::People: w = 320, h = 220; break;
+      case Pane::Midi: w = 340, h = 360; break;
+      case Pane::Settings: w = 560, h = 460; break;
+      case Pane::RoomSettings: w = 340, h = 330; break;
+      case Pane::Admin: w = 320, h = 170; break;
+      case Pane::Log: w = 400, h = 320; break;
+      case Pane::NewRoom: w = 320, h = 190; break;
+      case Pane::Profile: w = 320, h = 260; break;
+      case Pane::SiteBan: w = 380, h = 420; break;
+      default: break;
+    }
+    FRect r{0, 0, std::min(S(w), float(full_W) - S(16)), std::min(S(h), float(H) - S(16))};
+    r.x = mx - std::min(S(80), r.w / 2);
+    r.y = my - S(14);
+    return r;
+  }
+  static constexpr float kWinTitle = 28;
+  void win_clamp(FRect& r) const {
+    r.w = std::clamp(r.w, std::min(S(200), float(full_W)), std::max(S(200), float(full_W)));
+    r.h = std::clamp(r.h, std::min(S(120), float(H)), std::max(S(120), float(H)));
+    r.x = std::clamp(r.x, S(60) - r.w, std::max(S(60) - r.w, float(full_W) - S(60)));  // its title stays reachable
+    r.y = std::clamp(r.y, 0.f, std::max(0.f, float(H) - S(kWinTitle)));
+  }  // the window as shown now: scaled, and kept reachable on this screen (without changing where it was put)
+  FRect win_rect(const FreeWin& w) const {
+    FRect r{S(w.u.x), S(w.u.y), S(w.u.w), S(w.u.h)};
+    win_clamp(r);
+    // all of it on screen when it fits (a smaller window, or one shrunk since)
+    if (r.w <= float(full_W)) r.x = std::clamp(r.x, 0.f, float(full_W) - r.w);
+    if (r.h <= float(H)) r.y = std::clamp(r.y, 0.f, float(H) - r.h);
+    return r;
+  }
+  void win_set(FreeWin& w, const FRect& r) const { w.u = {r.x / S(1), r.y / S(1), r.w / S(1), r.h / S(1)}; }
+
+  // Puts p in a free window at r (out of any sidebar; its usual popup/dialog closes).
+  void win_place(Pane p, FRect r) {
+    for (auto& D : docks) {
+      const bool had = !D.groups.empty();
+      for (auto& gr : D.groups) std::erase(gr.tabs, p);
+      dock_normalize(D);
+      if (had && D.groups.empty()) D.open = false;
+    }
+    close_float_of(p);
+    win_clamp(r);
+    // placed (not moved): the whole window on screen if it fits
+    r.x = std::clamp(r.x, view_off + S(4), std::max(view_off + S(4), float(full_W) - view_r - r.w - S(4)));
+    r.y = std::clamp(r.y, top_inset() + S(4), std::max(top_inset() + S(4), float(H) - bottom_inset() - r.h - S(4)));
+    const int old = win_of(p);
+    const double t0 = old >= 0 ? wins[size_t(old)].t0 : now_ms;  // moved: no new opening
+    std::erase_if(wins, [&](const FreeWin& w) { return w.p == p; });
+    std::erase_if(wins_closing, [&](const FreeWin& w) { return w.p == p; });
+    wins.push_back({p, {}, t0});
+    win_set(wins.back(), r);
+    dock_save();
+    wins_save();
+  }
+  void win_close(int i) {
+    FreeWin w = wins[size_t(i)];
+    wins.erase(wins.begin() + i);
+    wins_save();
+    if (prefs.reduce_motion) return;
+    w.t0 = now_ms;
+    std::erase_if(wins_closing, [&](const FreeWin& c) { return c.p == w.p; });
+    wins_closing.push_back(w);
+  }
+  // Draws f() (a window at r) into win_tex, then that at size and opacity k (0..1), from its center.
+  template <class F>
+  void draw_grown(const FRect& r, float k, F&& f) {
+    if (!win_tex || win_tex_w != full_W || win_tex_h != H) {
+      if (win_tex) SDL_DestroyTexture(win_tex);
+      win_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, full_W, H);
+      win_tex_w = full_W;
+      win_tex_h = H;
+      if (win_tex) SDL_SetTextureBlendMode(win_tex, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+    }
+    if (!win_tex) return f();  // no render targets: no animation
+    batch.flush(ren);
+    SDL_Texture* prev = SDL_GetRenderTarget(ren);
+    SDL_SetRenderTarget(ren, win_tex);
+    SDL_SetRenderViewport(ren, nullptr);
+    SDL_SetRenderClipRect(ren, nullptr);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
+    SDL_RenderClear(ren);
+    f();
+    batch.flush(ren);
+    SDL_SetRenderViewport(ren, nullptr);
+    SDL_SetRenderClipRect(ren, nullptr);
+    SDL_SetRenderTarget(ren, prev);
+    SDL_SetRenderViewport(ren, nullptr);
+    SDL_SetRenderClipRect(ren, nullptr);
+    const float x0 = std::max(0.f, r.x - S(4)), y0 = std::max(0.f, r.y - S(4));
+    const float x1 = std::min(float(full_W), r.x + r.w + S(8)), y1 = std::min(float(H), r.y + r.h + S(10));
+    if (x1 <= x0 || y1 <= y0) return;
+    const SDL_FRect src{x0, y0, x1 - x0, y1 - y0};
+    const float sc = 0.92f + 0.08f * k;
+    const float cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    const SDL_FRect dst{cx + (x0 - cx) * sc, cy + (y0 - cy) * sc + (1 - k) * S(10), src.w * sc, src.h * sc};
+    SDL_SetTextureColorModFloat(win_tex, k, k, k);  // premultiplied: color and alpha together
+    SDL_SetTextureAlphaModFloat(win_tex, k);
+    SDL_RenderTexture(ren, win_tex, &src, &dst);
+  }
+  void wins_save() {
+    std::string s;
+    char b[96];
+    for (const FreeWin& w : wins) {
+      std::snprintf(b, sizeof b, "%s:%.0f,%.0f,%.0f,%.0f;", kPaneKey[int(w.p)], w.u.x, w.u.y, w.u.w, w.u.h);
+      s += b;
+    }
+    cfg.set("wins", s.empty() ? "-" : s);
+  }
+  void wins_load() {
+    wins.clear();
+    const std::string s = cfg.get("wins");
+    size_t i = 0;
+    while (i < s.size()) {
+      const size_t e = std::min(s.find(';', i), s.size());
+      const std::string item = s.substr(i, e - i);
+      i = e + 1;
+      const size_t c = item.find(':');
+      if (c == std::string::npos) continue;
+      float x, y, w, h;
+      if (std::sscanf(item.c_str() + c + 1, "%f,%f,%f,%f", &x, &y, &w, &h) != 4) continue;
+      for (int p = 0; p < kPanes; p++)
+        if (item.compare(0, c, kPaneKey[p]) == 0 && where(Pane(p)).d < 0 && win_of(Pane(p)) < 0)
+          wins.push_back({Pane(p), {x, y, w, h}});
+    }
+  }
+  // which window gets the mouse this frame (the frontmost under it)
+  void wins_pick() {
+    win_hot = -1;
+    if (top_layer != Base || pdrag.active || win_resize != Pane::Count) return;
+    for (int i = int(wins.size()); i-- > 0;) {
+      if (!pane_allowed(wins[size_t(i)].p)) continue;
+      if (win_rect(wins[size_t(i)]).contains(raw_mx, in.my)) {
+        win_hot = i;
+        return;
+      }
+    }
+  }
+  // Draws the windows (window coordinates), back to front; only win_hot gets the mouse.
+  void draw_wins(double now) {
+    if (wins.empty() && wins_closing.empty()) return;
+    batch.flush(ren);
+    SDL_Rect pvp{};
+    SDL_GetRenderViewport(ren, &pvp);
+    SDL_SetRenderViewport(ren, nullptr);
+    SDL_SetRenderClipRect(ren, nullptr);
+    const int sW = W;
+    W = full_W;
+    const float smx = in.mx;
+    in.mx = raw_mx;
+    // the corner being dragged resizes its window
+    if (win_resize != Pane::Count) {
+      const int wi = win_of(win_resize);
+      if (!in.held || wi < 0) {
+        win_resize = Pane::Count;
+        wins_save();
+      } else {
+        FRect r = wr_r0;
+        r.w = wr_r0.w + (raw_mx - wr_x0);
+        r.h = wr_r0.h + (in.my - wr_y0);
+        win_clamp(r);
+        win_set(wins[size_t(wi)], r);
+        want_resize_nwse = true;
+      }
+    }
+    int front = -1;
+    const bool was_consumed = in.consumed;
+    for (int i = 0; i < int(wins.size()); i++) {
+      FreeWin& w = wins[size_t(i)];
+      if (!pane_allowed(w.p)) continue;
+      // carried by its title: follows the pointer (hidden while over a sidebar target)
+      if (pdrag.active && pdrag.from_win && pdrag.p == w.p) {
+        if (drop_target().d >= 0) continue;
+        FRect r = win_rect(w);
+        r.x = raw_mx - pdrag.gdx;
+        r.y = in.my - pdrag.gdy;
+        win_clamp(r);
+        win_set(w, r);
+      }
+      in.consumed = i == win_hot ? was_consumed : true;  // the others don't see the mouse
+      const float k = appear(w.t0, 170);
+      if (k >= 1) {
+        if (draw_win(i, now)) front = i;
+      } else {  // opening: grows in
+        bool f = false;
+        draw_grown(win_rect(w), k, [&] { f = draw_win(i, now); });
+        if (f) front = i;
+      }
+      if (i >= int(wins.size())) break;  // closed or docked from its buttons
+    }
+    // closed ones shrink away, over the rest (they were in front a moment ago), seeing no mouse
+    std::erase_if(wins_closing, [&](const FreeWin& c) {
+      return now_ms - c.t0 >= 140 || win_of(c.p) >= 0 || where(c.p).d >= 0 || !pane_allowed(c.p);
+    });
+    for (size_t c = 0; c < wins_closing.size(); c++) {
+      const float k = 1 - appear(wins_closing[c].t0, 140);
+      in.consumed = true;
+      wins.push_back(wins_closing[c]);  // drawn as a window for its last frames
+      const int wi = int(wins.size()) - 1;
+      draw_grown(win_rect(wins.back()), k, [&] { draw_win(wi, now); });
+      if (int(wins.size()) > wi && wins[size_t(wi)].p == wins_closing[c].p) wins.erase(wins.begin() + wi);
+    }
+    in.consumed = was_consumed || (win_hot >= 0 && in.pressed);
+    if (front >= 0 && front < int(wins.size()) - 1) {  // clicked: to the front
+      std::rotate(wins.begin() + front, wins.begin() + front + 1, wins.end());
+      wins_save();
+    }
+    W = sW;
+    in.mx = smx;
+    SDL_SetRenderViewport(ren, &pvp);
+  }
+  // one window: returns true if it was clicked (to bring it forward)
+  bool draw_win(int i, double now) {
+    FreeWin& w = wins[size_t(i)];
+    const FRect r = win_rect(w);
+    const Pane p = w.p;
+    const bool pressed_in = in.pressed && !in.consumed && r.contains(in.mx, in.my);
+    const float th = S(kWinTitle);
+    batch.rrect({r.x + S(3), r.y + S(6), r.w, r.h}, S(10), {0, 0, 0, 80});  // shadow
+    batch.rrect(r, S(10), ui(Rgba{0x1c, 0x1c, 0x1e, 238}));
+    batch.rring(r, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
+    batch.rect(r.x + S(1), r.y + th, r.w - S(2), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 22}));
+    batch.flush(ren);
+    text.draw(Font::Bold, kPaneTitle[int(p)], r.x + S(12), r.y + (th - text.line_height(Font::Bold)) / 2, ui(kWhite));
+    // ⇥ dock, ✕ close
+    const FRect db{r.x + r.w - S(58), r.y + S(4), S(24), th - S(8)};
+    const FRect xb{r.x + r.w - S(30), r.y + S(4), S(24), th - S(8)};
+    if (dock_button(db, Base)) {
+      dock_default(p);
+      return false;
+    }
+    {
+      const bool xh = hit(xb, Base);
+      if (xh) {
+        batch.rrect(xb, S(4), ui(Rgba{0xff, 0xff, 0xff, 30}));
+        batch.flush(ren);
+      }
+      const auto xs = text.measure(Font::Normal, "✕");
+      text.draw(Font::Normal, "✕", xb.x + (xb.w - xs.w) / 2, xb.y + (xb.h - xs.h) / 2,
+                xh ? Rgba{0xff, 0x66, 0x66, 255} : ui(Rgba{0x99, 0x99, 0x99, 255}));
+      if (clicked(xb, Base)) {
+        win_close(i);
+        return false;
+      }
+    }
+    // the title: drag to move it (or into a sidebar)
+    const FRect tr{r.x, r.y, r.w - S(64), th};
+    if (hit(tr, Base)) want_hand = true;
+    if (clicked(tr, Base)) {
+      pdrag = {true, false, p, in.mx, in.my, true, in.mx - r.x, in.my - r.y, r};
+      return true;
+    }
+    // the corner: drag to resize
+    const FRect grip{r.x + r.w - S(16), r.y + r.h - S(16), S(16), S(16)};
+    const bool gh = hit(grip, Base);
+    if (gh) want_resize_nwse = true;
+    if (gh && in.pressed) {
+      in.consumed = true;
+      win_resize = p;
+      wr_x0 = in.mx;
+      wr_y0 = in.my;
+      wr_r0 = r;
+      return true;
+    }
+    draw_pane_rect(p, {r.x + S(2), r.y + th + S(1), r.w - S(4), r.h - th - S(1) - S(6)}, now);
+    // the grip's marks, over the contents
+    const Rgba gc = ui(Rgba{0xff, 0xff, 0xff, uint8_t(gh || win_resize == p ? 150 : 60)});
+    for (int k = 1; k <= 2; k++) {
+      const float o = S(4) * float(k) + S(2);
+      batch.tri(r.x + r.w - S(4), r.y + r.h - o - S(1.5f), r.x + r.w - S(4), r.y + r.h - o + S(1.5f) - S(3) + S(3),
+                r.x + r.w - o, r.y + r.h - S(4), gc);
+    }
+    batch.flush(ren);
+    if (pressed_in) {
+      in.consumed = true;
+      return true;
+    }
+    return false;
+  }
+
+  // A pane drag: starts once a held tab/title moves a few px; shows where it
+  // would land; lands on release.
+  DropTarget drop_target() const {
+    DropTarget t;
+    const float mx = raw_mx, my = in.my;
+    for (const GroupRect& gr : group_rects) {
+      if (!gr.r.contains(mx, my)) continue;
+      t.d = gr.d;
+      if (gr.g < 0) {  // an empty sidebar
+        t.g = -1;
+        t.mode = 2;
+        t.show = gr.r;
+        return t;
+      }
+      t.g = gr.g;
+      const float body_top = gr.r.y + gr.tab_h, body_h = gr.r.h - gr.tab_h;
+      if (my > body_top + body_h * 0.7f) {  // its bottom: a new group below
+        t.mode = 2;
+        t.show = {gr.r.x, body_top + body_h * 0.5f, gr.r.w, gr.r.h - gr.tab_h - body_h * 0.5f};
+      } else if (my > body_top && my < body_top + body_h * 0.3f) {  // its top: above
+        t.mode = 1;
+        t.show = {gr.r.x, gr.r.y, gr.r.w, gr.tab_h + body_h * 0.5f};
+      } else {  // on it: a tab
+        t.mode = 0;
+        t.show = gr.r;
+      }
+      return t;
+    }
+    // over the room near a window edge: dock on that side
+    const float zone = S(28);  // the very edge (anywhere else over the room places a window)
+    if (mx < view_off + zone && view_off < 1) return {0, -1, 2, {0, 0, S(140), float(H)}};
+    if (mx > float(full_W) - view_r - zone && view_r < 1)
+      return {1, -1, 2, {float(full_W) - S(140), 0, S(140), float(H)}};
+    if (mx < view_off || mx > float(full_W) - view_r) return {-2, -1, 0, {}};  // the sidebar's edge/padding
+    t.d = -1;  // over the room: float
+    return t;
+  }
+  void pane_drag_tick() {
+    if (!pdrag.armed) return;
+    if (!pdrag.active && std::hypot(raw_mx - pdrag.x0, in.my - pdrag.y0) > S(6)) {
+      pdrag.active = true;
+      close_float_of(pdrag.p);  // its window gets out of the way while it's carried
+    }
+    if (!pdrag.active) {
+      if (!in.held) pdrag.armed = false;
+      return;
+    }
+    const DropTarget t = drop_target();
+    batch.flush(ren);
+    // over a sidebar: where it would land, and a card with its name at the
+    // pointer; over the room: the window it would become (a moved window
+    // simply follows the pointer)
+    FRect ghost{};
+    if (t.d >= 0) {
+      batch.rrect(t.show, S(8), acc(60));
+      batch.rring(t.show, S(8), std::max(1.f, S(2)), acc(200));
+      const char* what = kPaneTitle[int(pdrag.p)];
+      const auto ls = text.measure(Font::Bold, what);
+      const FRect lr{raw_mx + S(12), in.my + S(8), ls.w + S(16), ls.h + S(8)};
+      batch.rrect(lr, S(5), ui(Rgba{0x22, 0x22, 0x24, 235}));
+      batch.rring(lr, S(5), std::max(1.f, S(1)), acc(200));
+      batch.flush(ren);
+      text.draw(Font::Bold, what, lr.x + S(8), lr.y + S(4), ui(kWhite));
+    } else if (t.d == -1 && !pdrag.from_win) {
+      ghost = win_default(pdrag.p, raw_mx, in.my);
+      win_clamp(ghost);
+      batch.rrect(ghost, S(10), ui(Rgba{0x1c, 0x1c, 0x1e, 150}));
+      batch.rring(ghost, S(10), std::max(1.f, S(2)), acc(180));
+      batch.rect(ghost.x + S(1), ghost.y + S(kWinTitle), ghost.w - S(2), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 30}));
+      batch.flush(ren);
+      text.draw(Font::Bold, kPaneTitle[int(pdrag.p)], ghost.x + S(12),
+                ghost.y + (S(kWinTitle) - text.line_height(Font::Bold)) / 2, ui(kWhite));
+    }
+    want_hand = true;
+    if (!in.held) {
+      const PaneDrag dr = pdrag;
+      pdrag = {};
+      if (t.d >= 0) {
+        dock_pane(dr.p, t.d, t.g, t.mode);
+      } else if (dr.from_win) {  // a moved window stays where it was let go (back home over a sidebar's edge)
+        if (const int wi = win_of(dr.p); wi >= 0) {
+          if (t.d == -2) win_set(wins[size_t(wi)], dr.home);
+          wins_save();
+        }
+      } else if (t.d == -1) {
+        win_place(dr.p, ghost);
+      }
+    }
+  }
+
+  // ---- the panels' contents, laid out from (0, 0) in a W x H rectangle ----
+  float chat_side_top = 0;  // the docked chat's history starts below its toggles
+  // Small switches for the chat's settings (as in Settings → Chat), wrapping
+  // onto more rows when the panel is narrow. Returns the height they take.
+  // A panel's small pill switch (the chat's and the log's rows): accent when
+  // on. Returns true when clicked. `enabled` false: dim and inert.
+  float chip_h() { return std::round(text.line_height(Font::Small) + S(6)); }
+  float chip_w(std::string_view label) { return text.measure(Font::Small, label).w + S(14); }
+  bool chip(const FRect& r, std::string_view label, bool on, int L, bool enabled = true) {
+    const bool h = enabled && hit(r, L);
+    const float hk = hover_k(r, h, 9);
+    batch.rrect(r, r.h / 2, on ? mix(acc_dim(0.55f), acc_dim(0.75f), hk)
+                               : ui(Rgba{0xff, 0xff, 0xff, uint8_t(14 + 22 * hk)}));
+    batch.flush(ren);
+    const auto ls = text.measure(Font::Small, label);
+    const Rgba fg = !enabled ? ui(Rgba{0x66, 0x66, 0x66, 255}) : on ? ui(kWhite) : ui(Rgba{0xaa, 0xaa, 0xaa, 255});
+    text.draw(Font::Small, label, r.x + (r.w - ls.w) / 2, r.y + (r.h - ls.h) / 2, fg);
+    return enabled && clicked(r, L);
+  }
+  // the docked chat's row: how messages look (what chat does is in Settings → Chat)
+  float chat_toggles() {
+    struct T {
+      const char* label;
+      bool* v;
+    };
+    const T ts[] = {{"Time", &prefs.chat_timestamps}, {"IDs", &prefs.chat_ids},
+                    {"Colored text", &prefs.chat_text_color}, {"No colors", &prefs.chat_no_colors}};
+    const float ch = chip_h(), gap = S(4), pad = S(6);
+    float x = pad, y = S(5);
+    for (const T& t : ts) {
+      const float w = chip_w(t.label);
+      if (x + w > float(W) - pad && x > pad) {
+        x = pad;
+        y += ch + gap;
+      }
+      if (chip({x, y, w, ch}, t.label, *t.v, Base)) {
+        *t.v = !*t.v;
+        save_prefs();
+        if (opt.persist) cfg.save();
+      }
+      x += w + gap;
+    }
+    const float bottom = y + ch + S(5);
+    batch.rect(pad, bottom, float(W) - 2 * pad, std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 18}));
+    batch.flush(ren);
+    return bottom + S(1);
+  }
+  void draw_pane_body(Pane p, double now) {
+    std::optional<Text::NoShadow> light_ns;
+    if (prefs.light_theme && p != Pane::Chat) light_ns.emplace(text);
+    auto centered = [&](const char* msg) {
+      const auto ms = text.measure(Font::Normal, msg, int(W - S(24)));
+      text.draw(Font::Normal, msg, std::max(S(12), (float(W) - ms.w) / 2), float(H) / 2 - ms.h / 2,
+                ui(Rgba{0xaa, 0xaa, 0xaa, 255}), int(W - S(24)));
+    };
+    switch (p) {
+      case Pane::Chat:
+        chat_side_top = chat_toggles();  // a row of the chat's settings along the top
+        if (room_chat_on()) draw_chat(now, true);
+        else centered("Chat is off in this room");
+        chat_side_top = 0;
+        break;
+      case Pane::Rooms:
+        if (!client.online()) centered("Offline");
+        else room_rows({0, 0, float(W), float(H)}, Base, pane_sc[int(p)], false);
+        break;
+      case Pane::People: people_body(pane_sc[int(p)], Base); break;
+      case Pane::Midi: midi_pane(pane_sc[int(p)]); break;
+      case Pane::Settings:
+        settings_docked = true;
+        draw_settings();
+        settings_docked = false;
+        if (in.released) {  // no OK to press here: keep what changed
+          save_prefs();
+          if (opt.persist) cfg.save();
+        }
+        break;
+      case Pane::RoomSettings: room_settings_pane(); break;
+      case Pane::Admin: admin_body(Base); break;
+      case Pane::Log: log_body(pane_sc[int(p)], Base); break;
+      case Pane::NewRoom: newroom_pane(); break;
+      case Pane::Profile: profile_pane(); break;
+      case Pane::SiteBan: siteban_pane(); break;
+      default: break;
+    }
+  }
+
+  // scrolling for a pane's contents: the wheel over it, clamped to what there is
+  float pane_scroll(Smooth& sc, float content_h, float view_h) {
+    if (in.wheel != 0 && in.mx >= 0 && in.my >= 0 && in.mx < float(W) && in.my < view_h) sc.target -= in.wheel * S(60);
+    sc.target = std::clamp(sc.target, 0.f, std::max(0.f, content_h - view_h));
+    sc.step(anim_dt);
+    return sc.pos;
+  }
+  void pane_scrollbar(const Smooth& sc, float content_h, float top, float view_h) {
+    if (content_h <= view_h + 1) return;
+    const float bh = view_h * view_h / content_h;
+    const float by = top + (view_h - bh) * (sc.pos / std::max(1.f, content_h - view_h));
+    batch.rrect({float(W) - S(5), by, S(3), bh}, S(1.5f), ui(Rgba{0xff, 0xff, 0xff, 60}));
+    batch.flush(ren);
+  }
+
+  // Everyone in the room as the names along the top show them: badges that
+  // wrap to the panel's width (tag, vanish, AFK, crown, hat; "Me" on yours),
+  // you first. Click one for the usual menu.
+  // A badge hops when its owner plays a note (like the site): up in 50 ms
+  // (ease-out), back down over 350 ms (ease-in-out). In px.
+  float badge_hop(const std::string& id, double t_ms) const {
+    if (prefs.reduce_motion) return 0;
+    const auto b = bounce_at.find(id == client.own_id() ? kOwnSrc : src_hash(id));
+    if (b == bounce_at.end()) return 0;
+    const double dt = t_ms - b->second;
+    constexpr double kUp = 50, kDown = 350;
+    if (dt >= 0 && dt < kUp) {
+      const float t = float(dt / kUp);
+      return S(6) * (1 - (1 - t) * (1 - t));
+    }
+    if (dt >= kUp && dt < kUp + kDown) {
+      const float t = float((dt - kUp) / kDown);
+      return S(6) * (1 - t * t * (3 - 2 * t));
+    }
+    return 0;
+  }
+  void people_body(Smooth& sc, int L) {
+    std::vector<const Participant*> ppl;
+    for (auto& up : client.participants()) {
+      if (prefs.hide_bots && is_bot(*up) && up->id != client.own_id()) continue;
+      if (up->id == client.own_id()) ppl.insert(ppl.begin(), up.get());
+      else ppl.push_back(up.get());
+    }
+    if (ppl.empty()) {
+      const char* m = client.online() ? "Nobody here" : "Offline";
+      const auto ms = text.measure(Font::Normal, m);
+      text.draw(Font::Normal, m, (float(W) - ms.w) / 2, float(H) / 2 - ms.h / 2, ui(Rgba{0x99, 0x99, 0x99, 255}));
+      return;
+    }
+    const auto& cr = client.channel().crown;
+    const float hgt = text.line_height(Font::Bold) + S(6), pad = S(8), gapx = S(5), gapy = S(14);
+    // lay out first (for the height), then draw
+    struct Item {
+      FRect r;
+      const Participant* p;
+      float tagw, vanw, afkw;
+    };
+    std::vector<Item> items;
+    float x = pad, y = S(14);  // room above the first row for crowns, hats and "Me"
+    for (const Participant* p : ppl) {
+      const std::string nm = p->name.empty() ? "?" : p->name;
+      const float tagw = p->has_tag && !p->tag_text.empty() ? text.measure(Font::Small, p->tag_text).w + S(8) : 0.f;
+      const float vanw = p->vanished ? text.measure(Font::Small, "VANISH").w + S(8) : 0.f;
+      const float afkw = p->afk && prefs.afk_badges ? text.measure(Font::Small, "AFK").w + S(8) : 0.f;
+      float w = text.measure(Font::Normal, nm).w + S(14) + (tagw ? tagw + S(4) : 0) + (vanw ? vanw + S(4) : 0) +
+                (afkw ? afkw + S(5) : 0);
+      w = std::min(w, float(W) - 2 * pad);
+      if (x + w > float(W) - pad && x > pad) {
+        x = pad;
+        y += hgt + gapy;
+      }
+      items.push_back({{x, y, w, hgt}, p, tagw, vanw, afkw});
+      x += w + gapx;
+    }
+    const float content = y + hgt + S(8);
+    const float scroll = pane_scroll(sc, content, float(H));
+    const SDL_Rect clip{0, 0, W, H};
+    SDL_SetRenderClipRect(ren, &clip);
+    for (Item& it : items) {
+      it.r.y -= scroll;
+      if (it.r.y + it.r.h < -S(16) || it.r.y > float(H)) continue;
+      const Participant& p = *it.p;
+      it.r.y -= badge_hop(p.id, now_ms);  // bounces when they play, like the names row
+      const bool h = hit(it.r, L);
+      Rgba bg = p.color;
+      if (h) bg = mix(bg, kWhite, 0.15f);
+      batch.rrect(it.r, S(3), bg);
+      batch.flush(ren);
+      ClipScope cs(ren, {int(it.r.x), int(it.r.y - S(16)), int(it.r.w), int(it.r.h + S(16))});  // long names stop at the badge
+      float tx = it.r.x + S(7);
+      auto tag = [&](std::string_view t, float tw, Rgba tbg, Rgba fg) {
+        const auto ts = text.measure(Font::Small, t);
+        batch.rrect({tx, it.r.y + (it.r.h - ts.h - S(2)) / 2, tw, ts.h + S(2)}, S(2), tbg);
+        batch.flush(ren);
+        text.draw(Font::Small, t, tx + S(4), it.r.y + (it.r.h - ts.h) / 2, fg);
+        tx += tw + S(4);
+      };
+      if (it.tagw) tag(p.tag_text, it.tagw, p.tag_color, kWhite);
+      if (it.vanw) tag("VANISH", it.vanw, {0x00, 0xff, 0xcc, 255}, kWhite);
+      const Rgba tc = (p.muted_notes || p.muted_chat) ? Rgba{0xff, 0x4a, 0x4a, 255} : kWhite;
+      text.draw(Font::Normal, p.name.empty() ? "?" : p.name, tx, it.r.y + S(3), tc);
+      if (it.afkw) {
+        const auto as = text.measure(Font::Small, "AFK");
+        const FRect ab{it.r.x + it.r.w - it.afkw - S(4), it.r.y + (it.r.h - as.h - S(2)) / 2, it.afkw, as.h + S(2)};
+        batch.rrect(ab, S(2), {0, 0, 0, 64});
+        batch.flush(ren);
+        text.draw(Font::Small, "AFK", ab.x + S(4), ab.y + S(1), kWhite);
+      }
+      const bool crowned = cr.present && cr.participant_id == p.id;
+      if (crowned) draw_crown(it.r.x + S(4), it.r.y - S(6));
+      if (const SiteImg* hi = hat_of(p.id)) blit(*hi, it.r.x + S(crowned ? 20 : 4), it.r.y - S(8));
+      if (p.id == client.own_id()) {
+        const auto ms = text.measure(Font::Small, "Me");
+        text.draw(Font::Small, "Me", std::round(it.r.x + (it.r.w - ms.w) / 2), std::round(it.r.y - ms.h * 0.6f), kWhite);
+      }
+      if (h && in.pressed) {
+        in.consumed = true;
+        if (p.id == client.own_id()) {
+          open_modal(Modal::UserSettings);
+        } else {
+          menu_participant = p.id;
+          menu_anchor = {it.r.x + pane_ox, it.r.y + pane_oy, it.r.w, it.r.h};
+        }
+      }
+    }
+    batch.flush(ren);
+    SDL_SetRenderClipRect(ren, nullptr);
+    pane_scrollbar(sc, content, 0, float(H));
+  }
+
+  // Staff actions (the buttons that used to sit on the bar), for those allowed:
+  // a grid that fits its width, as many columns as fit at ~110 px each.
+  void admin_body(int L) {
+    const float pad = S(10), gap = S(6), bh = S(30);
+    if (!is_staff()) {
+      text.draw(Font::Normal, "Only for staff.", pad, pad, ui(Rgba{0x99, 0x99, 0x99, 255}));
+      return;
+    }
+    struct Act {
+      std::string label;
+      bool on;
+      std::function<void()> f;
+    };
+    std::vector<Act> acts;
+    const auto& cs = client.channel().settings;
+    if (client.has_permission("clearChat"))
+      acts.push_back({"Clear Chat", false, [this] {
+                        ask("Clear chat", "Are you sure you want to clear chat?", nullptr,
+                            [this](const std::string&) { client.clear_chat(); });
+                      }});
+    if (!cs.lobby && !client.is_owner() &&
+        (client.has_permission("chownAnywhere") || (!cs.owner_id.empty() && cs.owner_id == client.own_user_id())))
+      acts.push_back({"Get Crown", false, [this] { client.give_crown(client.own_id()); }});
+    if (client.is_owner()) acts.push_back({"Drop Crown", false, [this] { client.give_crown(""); }});
+    if (client.has_permission("vanish")) {
+      const Participant* me = client.own();
+      const bool v = me && me->vanished;
+      acts.push_back({v ? "Unvanish" : "Vanish", v, [this, v] { client.set_vanish(!v); }});
+    }
+    if (client.has_permission("siteBan")) acts.push_back({"Site Ban...", false, [this] { open_modal(Modal::SiteBan); }});
+    if (client.has_permission("chsetAnywhere") || client.is_owner())
+      acts.push_back({"Room Settings", pane_shown(Pane::RoomSettings), [this] { open_pane(Pane::RoomSettings); }});
+    acts.push_back({"People", pane_shown(Pane::People), [this] { open_pane(Pane::People); }});
+    acts.push_back({"Log", pane_shown(Pane::Log), [this] { open_pane(Pane::Log); }});
+    acts.push_back({"Hide Hidden Rooms", prefs.hide_hidden_rooms, [this] {  // for screensharing
+                      prefs.hide_hidden_rooms = !prefs.hide_hidden_rooms;
+                      save_prefs();
+                      if (opt.persist) cfg.save();
+                    }});
+    acts.push_back({"Hide Others' DMs", prefs.hide_spy_dms, [this] {  // socialspy, e.g. for screensharing
+                      prefs.hide_spy_dms = !prefs.hide_spy_dms;
+                      chat_sc.reset();
+                      save_prefs();
+                      if (opt.persist) cfg.save();
+                    }});
+    const float avail = std::max(S(40), float(W) - 2 * pad);
+    float minw = S(110);
+    for (auto& a : acts) minw = std::max(minw, std::min(avail, button_w(a.label)));  // no label cut short
+    const int cols = std::max(1, int((avail + gap) / (minw + gap)));
+    const float bw = (avail - gap * float(cols - 1)) / float(cols);
+    float y = pad;
+    for (size_t i = 0; i < acts.size(); i++) {
+      const int c = int(i) % cols;
+      if (i > 0 && c == 0) y += bh + gap;
+      if (button({pad + float(c) * (bw + gap), y, bw, bh}, acts[i].label, L, true, acts[i].on)) acts[i].f();
+    }
+    pane_content_h[int(Pane::Admin)] = y + bh + pad;
+  }
+
+  // ---- the dialogs as panels (the same fields; their button doesn't close anything) ----
+  void newroom_pane() {
+    const Rgba fg = ui(Rgba{0xee, 0xee, 0xee, 255});
+    const float x = S(14), w = float(W) - S(28), fh = S(26);
+    float y = S(12);
+    text.draw(Font::Normal, "Room name", x, y, fg);
+    y += S(20);
+    field({x, y, w, fh}, f_room_name, Base, false, "Room name");
+    y += fh + S(10);
+    checkbox(x, y, "Visible in room list", f_visible, Base);
+    y += S(28);
+    const float bw = std::min(S(100), w);
+    if (button({x + w - bw, y, bw, S(28)}, "Create", Base, client.online() && !f_room_name.empty(), true)) {
+      do_create_room();
+      f_room_name.clear();
+      set_focus(nullptr);
+    }
+    pane_content_h[int(Pane::NewRoom)] = y + S(40);
+  }
+  void profile_pane() {
+    const Rgba fg = ui(Rgba{0xee, 0xee, 0xee, 255}), dim = ui(Rgba{0x99, 0x99, 0x99, 255});
+    const float x = S(14), w = float(W) - S(28), fh = S(26);
+    float y = S(12);
+    const Participant* me = client.own();
+    if (focus != &f_name && focus != &f_color && me && f_name.empty() && f_color.empty()) {  // fill once
+      f_name = me->name;
+      f_color = me->color_hex;
+    }
+    text.draw(Font::Normal, "Name", x, y, fg);
+    y += S(20);
+    field({x, y, w, fh}, f_name, Base, false, "My fancy new name");
+    y += fh + S(10);
+    text.draw(Font::Normal, "Color (hex)", x, y, fg);
+    y += S(20);
+    field({x, y, w - S(34), fh}, f_color, Base, false, "#ff8ff9");
+    Rgba pv;
+    batch.rrect({x + w - S(28), y, S(28), fh}, S(4), parse_hex_color(f_color, pv) ? pv : ui(Rgba{0x77, 0x77, 0x77, 255}));
+    batch.flush(ren);
+    y += fh + S(10);
+    if (me) {  // your id, click to copy
+      const std::string& uid = me->user_id.empty() ? me->id : me->user_id;
+      const std::string idl = "ID: " + uid;
+      const auto is = text.measure(Font::Small, idl, int(w));
+      const FRect ir{x, y, std::min(is.w, w), is.h};
+      const bool ih = hit(ir, Base);
+      text.draw(Font::Small, idl, x, y, ih ? fg : dim, int(w));
+      if (ih) want_hand = true;
+      if (now_ms - id_copied_t < 1500 && id_copied == uid) text.draw(Font::Small, "copied ✓", x, y + is.h, {0x8f, 0xd0, 0x8f, 255});
+      if (clicked(ir, Base)) {
+        set_clipboard(uid);
+        id_copied = uid;
+        id_copied_t = now_ms;
+      }
+      y += is.h + S(18);
+    }
+    const float bw = std::min(S(100), w);
+    const bool changed = me && (f_name != me->name || f_color != me->color_hex);
+    if (button({x + w - bw, y, bw, S(28)}, "Apply", Base, changed, changed)) {
+      do_apply_profile();
+      set_focus(nullptr);
+    }
+    if (changed && button({x + w - 2 * bw - S(6), y, bw, S(28)}, "Revert", Base)) {
+      f_name = me->name;
+      f_color = me->color_hex;
+    }
+    pane_content_h[int(Pane::Profile)] = y + S(40);
+  }
+  void siteban_pane() {
+    const float x = S(14), w = float(W) - S(28), fh = S(26);
+    float y = S(12) + draw_siteban_body(x, S(12), w, fh, ui(Rgba{0xee, 0xee, 0xee, 255}), Base, false) + S(10);
+    const float bw = std::min(S(100), w);
+    if (button({x + w - bw, y, bw, S(28)}, "Ban", Base, true, true) && do_siteban()) {
+      notify("Site ban", "Sent the ban for " + f_ban_id + ".", 5000);
+      f_ban_id.clear();
+      f_ban_note.clear();
+    }
+    pane_content_h[int(Pane::SiteBan)] = y + S(40);
+    draw_ban_reason_list();  // over the fields, inside the panel
+  }
+
+  // the MIDI In/Out device cards, scrolling
+  void midi_pane(Smooth& sc) {
+    const float ch = midi_body_h() + S(8);
+    const float scroll = pane_scroll(sc, ch, float(H));
+    const SDL_Rect clip{0, 0, W, H};
+    SDL_SetRenderClipRect(ren, &clip);
+    draw_midi_body({0, 0, float(W), float(H)}, S(2) - scroll, 1);
+    batch.flush(ren);
+    SDL_SetRenderClipRect(ren, nullptr);
+    pane_scrollbar(sc, ch, 0, float(H));
+  }
+
+  // ---- Room Settings: one form, in the dialog and the docked panel ----
+  // Its own copy of the room's settings, reloaded when they change on the
+  // server (unless you've edited them); Apply sends them. While you edit the
+  // colors the room's background previews them.
+  bool rs_visible = true, rs_chat = true, rs_crownsolo = false, rs_nocuss = false, rs_noindex = false, rs_bots = true;
+  bool rs_has_c2 = false;
+  std::string rs_color, rs_color2, rs_loaded;
+  ChannelSettings rs_base;  // what the form was loaded from (edited = differs from it)
+  int rs_limit = 50;
+  Smooth rs_sc;  // the dialog's scroll
+  float rs_form_h = S(300);
+  double rs_preview_t = -1e18;
+  Rgba rs_pc1{}, rs_pc2{};
+  bool rs_previewing() const { return now_ms - rs_preview_t < 150; }
+  bool rs_can() const { return client.is_owner() || (client.online() && client.has_permission("chsetAnywhere")); }
+  std::string rs_snapshot() const {
+    const auto& st = client.channel().settings;
+    return client.channel().id + "|" + st.color + "|" + st.color2 + "|" + char('0' + st.visible) + char('0' + st.chat) +
+           char('0' + st.crownsolo) + char('0' + st.no_cussing) + char('0' + st.noindex) + char('0' + st.allow_bots) +
+           "|" + std::to_string(st.has_limit ? st.limit : 50);
+  }
+  void rs_load() {
+    const auto& st = client.channel().settings;
+    rs_loaded = rs_snapshot();
+    rs_base = st;
+    rs_visible = st.visible;
+    rs_chat = st.chat;
+    rs_crownsolo = st.crownsolo;
+    rs_nocuss = st.no_cussing;
+    rs_noindex = st.noindex;
+    rs_bots = st.allow_bots;
+    rs_color = st.color;  // empty: the server sent none (the placeholder shows the usual one)
+    rs_has_c2 = !st.color2.empty();
+    rs_color2 = st.color2;
+    rs_limit = st.has_limit ? st.limit : 50;
+  }
+  // the form as settings to send
+  ChannelSettings rs_settings() const {
+    ChannelSettings set = client.channel().settings;
+    set.visible = rs_visible;
+    set.chat = rs_chat;
+    set.crownsolo = rs_crownsolo;
+    set.no_cussing = rs_nocuss;
+    set.noindex = rs_noindex;
+    set.allow_bots = rs_bots;
+    Rgba tmp;
+    if (parse_hex_color(rs_color, tmp)) set.color = to_hex(tmp);
+    else if (rs_color.empty()) set.color = rs_base.color;  // left empty: unchanged
+    set.color2 = rs_has_c2 && parse_hex_color(rs_color2, tmp) ? to_hex(tmp) : "";
+    set.limit = std::clamp(rs_limit, 0, 99);
+    set.has_limit = true;
+    return set;
+  }
+  // the form differs from the room's settings now
+  bool rs_dirty() const { return rs_differs(client.channel().settings); }
+  bool rs_edited() const { return rs_differs(rs_base); }
+  bool rs_differs(const ChannelSettings& b) const {
+    const ChannelSettings a = rs_settings();
+    auto lower = [](std::string s) {
+      for (char& c : s) c = char(std::tolower(uint8_t(c)));
+      return s;
+    };
+    return a.visible != b.visible || a.chat != b.chat || a.crownsolo != b.crownsolo || a.no_cussing != b.no_cussing ||
+           a.noindex != b.noindex || a.allow_bots != b.allow_bots || lower(a.color) != lower(b.color) ||
+           lower(a.color2) != lower(b.color2) || a.limit != (b.has_limit ? b.limit : 50);
+  }
+  void rs_apply() {
+    client.set_channel_settings(rs_settings());
+    set_focus(nullptr);
+    rs_loaded.clear();  // then show what the server keeps
+  }
+  // automatic outer color: the inner one minus 0x40 per channel, like the site
+  static Rgba rs_auto_c2(Rgba c) {
+    auto d = [](uint8_t v) { return uint8_t(std::max(0, int(v) - 0x40)); };
+    return {d(c.r), d(c.g), d(c.b), 255};
+  }
+  // A switch row like Settings': label, hint under it, the switch on the right.
+  float rs_switch(float x0, float x1, float y, std::string_view label, bool& v, std::string_view hint, int L) {
+    const int tw = int(std::max(S(60), x1 - S(36) - S(10) - x0));
+    const float lh = text.measure(Font::Normal, label, tw).h, hh = hint.empty() ? 0 : text.measure(Font::Small, hint, tw).h;
+    const float rh = std::max(S(30), lh + hh + S(10));
+    const FRect row{x0 - S(6), y, x1 - x0 + S(12), rh};
+    const bool h = hit(row, L);
+    if (h) {
+      batch.rrect(row, S(4), ui(Rgba{0xff, 0xff, 0xff, 12}));
+      batch.flush(ren);
+    }
+    const bool ro = L < 0;
+    text.draw(Font::Normal, label, x0, y + (rh - lh - hh) / 2, ui(ro ? Rgba{0xbb, 0xbb, 0xbb, 255} : kWhite), tw);
+    if (hh) text.draw(Font::Small, hint, x0, y + (rh - lh - hh) / 2 + lh, ui(Rgba{0x99, 0x99, 0x99, 255}), tw);
+    const float sw = S(36), sh = S(20);
+    const FRect sr{x1 - sw, y + (rh - sh) / 2, sw, sh};
+    float& k = switch_anim.try_emplace(&v, v ? 1.f : 0.f).first->second;
+    k += ((v ? 1.f : 0.f) - k) * (1 - std::exp(-anim_dt * 18));
+    Rgba on = acc();
+    if (ro) on = mix(on, ui(Rgba{0x55, 0x55, 0x55, 255}), 0.5f);
+    const Rgba off = ui(Rgba{0x55, 0x55, 0x55, 255});
+    auto l = [k](uint8_t a, uint8_t b) { return uint8_t(std::lround(a + (b - a) * k)); };
+    batch.rrect(sr, sh / 2, {l(off.r, on.r), l(off.g, on.g), l(off.b, on.b), 255});
+    const float kr = sh / 2 - S(2.5f);
+    batch.rrect({sr.x + S(2.5f) + k * (sw - sh), sr.y + S(2.5f), 2 * kr, 2 * kr}, kr, ro ? Rgba{0xcc, 0xcc, 0xcc, 255} : kWhite);
+    batch.flush(ren);
+    if (h && in.pressed && !in.consumed) {
+      in.consumed = true;
+      v = !v;
+    }
+    return rh;
+  }
+  // The form from (x, y), w wide; returns its height. L < 0: read only.
+  float room_settings_form(float x, float y0, float w, int L) {
+    if (rs_snapshot() != rs_loaded && (rs_loaded.empty() || !rs_edited())) rs_load();  // keeps your edits
+    const float x1 = x + w;
+    float y = y0;
+    const Rgba dim = ui(Rgba{0x99, 0x99, 0x99, 255});
+    auto section = [&](std::string_view t) {
+      y += S(8);
+      text.draw(Font::Small, t, x, y, acc_text());
+      y += text.line_height(Font::Small) + S(4);
+    };
+    // which room, and whose
+    {
+      const auto& ch = client.channel();
+      text.draw(Font::Bold, ch.id.empty() ? "?" : ch.id, x, y, ui(kWhite), int(w));
+      y += text.measure(Font::Bold, ch.id.empty() ? "?" : ch.id, int(w)).h + S(2);
+      std::string who;
+      if (client.is_owner()) who = "You own this room.";
+      else if (ch.crown.present && !ch.crown.participant_id.empty()) {
+        const Participant* o = client.find(ch.crown.participant_id);
+        who = "Owner: " + (o ? o->name : std::string("someone"));
+      } else who = "The crown is free.";
+      if (L < 0) who += " Only the owner can change these.";
+      text.draw(Font::Small, who, x, y, dim, int(w));
+      y += text.measure(Font::Small, who, int(w)).h;
+    }
+    section("ROOM");
+    y += rs_switch(x, x1, y, "Visible", rs_visible, "Listed in the room list", L);
+    y += rs_switch(x, x1, y, "Hide who's here", rs_noindex, "The room list doesn't show the players", L);
+    y += rs_switch(x, x1, y, "Chat", rs_chat, "Everyone can chat", L);
+    y += rs_switch(x, x1, y, "No cussing", rs_nocuss, "Swearing is filtered from chat", L);
+    y += rs_switch(x, x1, y, "Only the owner can play", rs_crownsolo, {}, L);
+    y += rs_switch(x, x1, y, "Allow bots", rs_bots, "Bot accounts can join", L);
+    section("COLORS");
+    {
+      const float fh = S(26), fw = std::min(S(110), w - S(120)), lh = text.line_height(Font::Normal);
+      auto color_row = [&](const char* label, std::string& f, std::string_view ph) {
+        text.draw(Font::Normal, label, x, y + (fh - lh) / 2, ui(L < 0 ? Rgba{0xbb, 0xbb, 0xbb, 255} : kWhite));
+        const float fx = x1 - fw - S(34);
+        field({fx, y, fw, fh}, f, L, false, ph);
+        Rgba c;
+        const bool empty = f.empty(), ok = parse_hex_color(empty ? std::string(ph) : f, c);  // empty: the usual one
+        batch.rrect({x1 - S(28), y, S(28), fh}, S(4), ok ? c : ui(Rgba{0x44, 0x44, 0x44, 255}));
+        if (!ok) batch.rring({x1 - S(28), y, S(28), fh}, S(4), std::max(1.f, S(1)), {0xff, 0x55, 0x55, 200});
+        batch.flush(ren);
+        y += fh + S(6);
+      };
+      color_row("Color", rs_color, "#3b5054");
+      y += rs_switch(x, x1, y, "Second color", rs_has_c2, "The outer color; off: a darker shade of the first", L);
+      if (rs_has_c2) {
+        if (rs_color2.empty()) {
+          Rgba c;
+          if (parse_hex_color(rs_color, c)) rs_color2 = to_hex(rs_auto_c2(c));
+        }
+        color_row("Color 2", rs_color2, "#001014");
+      }
+      // the room previews the colors while they're edited
+      Rgba c1, c2;
+      if (L >= 0 && rs_dirty() && parse_hex_color(rs_color, c1)) {
+        if (!(rs_has_c2 && parse_hex_color(rs_color2, c2))) c2 = rs_auto_c2(c1);
+        rs_pc1 = c1;
+        rs_pc2 = c2;
+        rs_preview_t = now_ms;
+      }
+    }
+    section("PLAYERS");
+    {
+      const float rh = S(32), lh = text.line_height(Font::Normal), bw = S(28);
+      text.draw(Font::Normal, "Player limit", x, y + (rh - lh) / 2, ui(L < 0 ? Rgba{0xbb, 0xbb, 0xbb, 255} : kWhite));
+      const FRect plus{x1 - bw, y + S(3), bw, rh - S(6)}, minus{x1 - bw * 2 - S(48), y + S(3), bw, rh - S(6)};
+      for (auto [r, g, d] : {std::tuple{minus, "−", -1}, std::tuple{plus, "+", 1}}) {
+        const bool h = hit(r, L);
+        batch.rrect(r, S(4), mix(ui(Rgba{0x3a, 0x3a, 0x3a, 255}), ui(Rgba{0x50, 0x50, 0x50, 255}), hover_k(r, h, 10)));
+        batch.flush(ren);
+        const auto gs = text.measure(Font::Bold, g);
+        text.draw(Font::Bold, g, r.x + (r.w - gs.w) / 2, r.y + (r.h - gs.h) / 2, ui(L < 0 ? Rgba{0x88, 0x88, 0x88, 255} : kWhite));
+        if (clicked(r, L)) rs_limit = std::clamp(rs_limit + d * ((SDL_GetModState() & SDL_KMOD_SHIFT) ? 10 : 1), 0, 99);
+      }
+      const std::string n = std::to_string(rs_limit);
+      const auto ns = text.measure(Font::Bold, n);
+      text.draw(Font::Bold, n, minus.x + bw + (S(48) - ns.w) / 2, y + (rh - ns.h) / 2, ui(kWhite));
+      y += rh;
+      text.draw(Font::Small, "Up to 99. Shift+click: steps of 10.", x, y, dim, int(w));
+      y += text.line_height(Font::Small);
+    }
+    return y - y0;
+  }
+  // Drop crown on the left; Revert and Apply (only with changes) on the right.
+  // Returns true when Apply was pressed.
+  bool room_settings_buttons(float x, float y, float w, int L, bool revert) {
+    const float bh = S(28), bw = std::min(S(90), (w - S(8)) / 3);
+    bool applied = false;
+    const bool dirty = rs_dirty();
+    if (button({x + w - bw, y, bw, bh}, "Apply", L, dirty, dirty)) {  // the main action: accent
+      rs_apply();
+      applied = true;
+    }
+    if (revert && dirty && button({x + w - 2 * bw - S(6), y, bw, bh}, "Revert", L)) rs_load();
+    if (client.is_owner() && button({x, y, std::min(S(100), w / 3), bh}, "Drop crown", L)) client.give_crown("");
+    return applied;
+  }
+  // docked (or in a window): the whole panel scrolls (draw_pane_rect)
+  void room_settings_pane() {
+    if (!client.online()) {
+      text.draw(Font::Normal, "Offline", S(12), S(10), ui(Rgba{0x99, 0x99, 0x99, 255}));
+      return;
+    }
+    const int L = rs_can() ? int(Base) : -1;
+    const float x = S(14), w = float(W) - S(28);
+    float y = S(10) + room_settings_form(x, S(10), w, L) + S(14);
+    if (L >= 0) {
+      room_settings_buttons(x, y, w, L, true);
+      y += S(28);
+    }
+    pane_content_h[int(Pane::RoomSettings)] = y + S(12);
+  }
+  // the dialog: title (drag it into a sidebar), the form (scrolls if tall), the buttons
+  void draw_room_settings_modal() {
+    const float ap = appear(modal_open_t, 180);
+    batch.rect(0, 0, float(W), float(H), {0, 0, 0, uint8_t(120 * ap)});
+    const float mw = std::min(S(430), float(W) - S(20));
+    const float title_h = S(46), foot_h = S(52);
+    const float mh = std::min(float(H) - S(30), title_h + rs_form_h + foot_h);
+    FRect box{(float(W) - mw) / 2, (float(H) - mh) / 2 + (1 - ap) * S(20), mw, mh};
+    batch.rrect({box.x + S(3), box.y + S(5), box.w, box.h}, S(10), {0, 0, 0, uint8_t(80 * ap)});
+    batch.rrect(box, S(10), ui(Rgba{0x1c, 0x1c, 0x1e, 235}));
+    batch.rring(box, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
+    batch.flush(ren);
+    text.draw(Font::Large, "Room Settings", box.x + S(16), box.y + S(14), ui(Rgba{0xee, 0xee, 0xee, 255}));
+    if (dock_button({box.x + box.w - S(70), box.y + S(10), S(28), S(26)}, ModalL)) {
+      dock_default(Pane::RoomSettings);
+      return;
+    }
+    const FRect xb{box.x + box.w - S(38), box.y + S(10), S(28), S(26)};
+    {
+      const bool xh = hit(xb, ModalL);
+      const auto xs = text.measure(Font::Normal, "✕");
+      text.draw(Font::Normal, "✕", xb.x + (xb.w - xs.w) / 2, xb.y + (xb.h - xs.h) / 2,
+                xh ? Rgba{0xff, 0x66, 0x66, 255} : ui(Rgba{0x99, 0x99, 0x99, 255}));
+      if (clicked(xb, ModalL)) {
+        modal = Modal::None;
+        set_focus(nullptr);
+        return;
+      }
+    }
+    if (clicked({box.x, box.y, box.w - S(76), title_h - S(6)}, ModalL))
+      pdrag = {true, false, Pane::RoomSettings, in.mx + view_off, in.my};
+    batch.rect(box.x + S(1), box.y + title_h - S(1), box.w - S(2), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 22}));
+    const int L = rs_can() ? int(ModalL) : -1;
+    const FRect body{box.x, box.y + title_h, box.w, box.h - title_h - foot_h};
+    in_pane(body, [&] {
+      const float sc = pane_scroll(rs_sc, rs_form_h, float(H));
+      rs_form_h = room_settings_form(S(18), S(4) - sc, float(W) - S(36), L) + S(16);
+      pane_scrollbar(rs_sc, rs_form_h, 0, float(H));
+    });
+    batch.rect(box.x + S(1), body.y + body.h, box.w - S(2), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 22}));
+    batch.flush(ren);
+    if (L >= 0) {
+      if (room_settings_buttons(box.x + S(16), body.y + body.h + S(12), box.w - S(32), ModalL, false)) {
+        modal = Modal::None;
+        return;
+      }
+      const float bw = std::min(S(90), (box.w - S(40)) / 3);
+      if (button({box.x + box.w - S(16) - 2 * bw - S(6), body.y + body.h + S(12), bw, S(28)}, "Cancel", ModalL)) {
+        modal = Modal::None;
+        set_focus(nullptr);
+        return;
+      }
+    } else if (button({box.x + box.w - S(16) - S(90), body.y + body.h + S(12), S(90), S(28)}, "Close", ModalL)) {
+      modal = Modal::None;
+      return;
+    }
+    if (in.pressed && !in.consumed) {
+      if (!box.contains(in.mx, in.my)) {
+        modal = Modal::None;
+        set_focus(nullptr);
+      }
+      in.consumed = true;
+    }
+  }
+
+  // People and Admin, when not docked: a small window over the room, above the
+  // bar on the right. Its title drags it into a sidebar.
+  void draw_float_pane(double now) {
+    if (float_pane == Pane::Count) return;
+    if (!pane_allowed(float_pane) || docked(float_pane)) {
+      float_pane = Pane::Count;
+      return;
+    }
+    const float ap = appear(float_open_t, 160);
+    const float bar_h = S(40), head_h = S(30);
+    const float w = std::min(S(300), float(W) - S(16));
+    float body_h = float_pane == Pane::People ? S(8) + float(client.participants().size()) * S(30)
+                   : float_pane == Pane::Log  ? S(320)
+                                              : S(230);
+    const float h = std::min(float(H) - bar_h - S(70), head_h + body_h);
+    const FRect box{float(W) - w - S(8), bar_popup_y(h, ap), w, h};
+    batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});
+    batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
+    batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
+    batch.rect(box.x + S(1), box.y + head_h - S(1), box.w - S(2), std::max(1.f, S(1)), ui(Rgba{0x3a, 0x3a, 0x3a, 255}));
+    batch.flush(ren);
+    const FRect title{box.x, box.y, box.w - S(64), head_h};
+    text.draw(Font::Bold, kPaneTitle[int(float_pane)], box.x + S(10), box.y + (head_h - text.line_height(Font::Bold)) / 2,
+              ui(kWhite));
+    if (hit(title, Popup)) want_hand = true;
+    if (clicked(title, Popup)) pdrag = {true, false, float_pane, in.mx + view_off, in.my};
+    // dock (into the primary sidebar) and close
+    const FRect db{box.x + box.w - S(60), box.y + S(4), S(26), head_h - S(8)};
+    const FRect xb{box.x + box.w - S(32), box.y + S(4), S(26), head_h - S(8)};
+    for (int i = 0; i < 2; i++) {
+      const FRect& r = i ? xb : db;
+      const bool hv = hit(r, Popup);
+      if (hv) batch.rrect(r, S(4), ui(Rgba{0xff, 0xff, 0xff, 25}));
+      batch.flush(ren);
+      const char* g = i ? "✕" : "⇥";
+      const auto gs = text.measure(Font::Normal, g);
+      text.draw(Font::Normal, g, r.x + (r.w - gs.w) / 2, r.y + (r.h - gs.h) / 2,
+                hv ? ui(kWhite) : ui(Rgba{0x99, 0x99, 0x99, 255}));
+    }
+    if (clicked(db, Popup)) {
+      dock_default(float_pane);
+      return;
+    }
+    if (clicked(xb, Popup)) {
+      float_pane = Pane::Count;
+      return;
+    }
+    const FRect body{box.x + view_off, box.y + head_h, box.w, box.h - head_h - S(4)};
+    const int prev_top = top_layer;
+    top_layer = Base;  // its contents are laid out with the panels' (Base) widgets
+    in_pane(body, [&] {
+      if (float_pane == Pane::People) people_body(pane_sc[int(Pane::People)], Base);
+      else if (float_pane == Pane::Log) log_body(pane_sc[int(Pane::Log)], Base);
+      else admin_body(Base);
+    });
+    top_layer = prev_top;
+    if (in.pressed && !in.consumed && !box.contains(in.mx, in.my)) float_pane = Pane::Count;
+    else if (in.pressed && box.contains(in.mx, in.my)) in.consumed = true;
   }
 
   // side: draw as the docked sidebar; dy: push the regular chat down (it slides
@@ -3559,41 +5743,30 @@ struct App::Impl {
     SDL_RenderTexture(ren, chat_fade_tex, nullptr, &dst);
   }
 
-  // the docked chat's floating panel, in window coordinates
-  FRect sidebar_panel() const { return {S(4), S(4), std::max(S(20), view_off - S(8)), float(H) - S(8)}; }
   void draw_chat(double now, bool side, float dy = 0) {
     Text::NoShadow no_auto(text);  // chat draws the site's own #888 / #aaa shadow
-    const float bar_h = S(40);
     // full width over the piano, like the site; or the whole sidebar
-    const float cw = side ? std::max(S(40), view_off - S(12)) : std::max(S(200), float(W) - S(12));
+    const float cw = side ? std::max(S(40), float(W) - S(12)) : std::max(S(200), float(W) - S(12));
     const float input_h = S(24);
-    const float input_y = side ? float(H) - input_h - S(12) : float(H) - bar_h - input_h - S(6) + dy;
+    const float input_y = side ? float(H) - input_h - S(8) : float(H) - bottom_inset() - input_h - S(6) - (prefs.bar_top ? S(2) : 0) + dy;
     const bool focused = focus == &chat_input || side;  // the sidebar always shows the full chat
-    if (side) {
-      // header: title + undock button
-      const float hh = S(30), top = S(4);  // inside the floating panel
-      text.draw(Font::Bold, "Chat", S(14), top + (hh - text.line_height(Font::Bold)) / 2 + S(2), kWhite);
-      const char* ul = "⇤ Undock";
-      const auto us = text.measure(Font::Small, ul);
-      FRect ub{view_off - us.w - S(24), top + S(5), us.w + S(12), hh - S(6)};
-      if (ub.x > S(60)) {
-        const bool uh = hit(ub, Base);
-        batch.rrect(ub, S(3), uh ? Rgba{0xff, 0xff, 0xff, 50} : Rgba{0xff, 0xff, 0xff, 20});
-        batch.flush(ren);
-        text.draw(Font::Small, ul, ub.x + S(6), ub.y + (ub.h - us.h) / 2, kWhite);
-        if (clicked(ub, Base)) set_chat_sidebar(false);
-      }
-    }
     const bool replying = focus == &chat_input && !reply.id.empty();
     const float reply_h = replying ? S(24) : 0;
     // like the site: history reaches up to the piano whether or not chat is open
-    const float area_bottom = input_y - S(4) - reply_h;
+    float area_bottom = input_y - S(4) - reply_h;
+    // the "people are playing" line sits just above the message box: history starts above it
+    if (!side && player_count_shown() && prefs.player_count_pos == 0)
+      area_bottom -= text.line_height(Font::Huge) + S(4);
     // regular chat runs right up to the piano's frame, so lines scroll away under it
-    const float area_h = side ? std::max(S(40), area_bottom - S(36))
-                              : std::max(S(120), area_bottom - dy - (py + wkh + S(3)));
-    const float area_top = area_bottom - area_h;
+    float area_h = side ? std::max(S(40), area_bottom - chat_side_top - S(4))
+                        : std::max(S(120), area_bottom - dy - (py + wkh + S(3)));
+    float area_top = area_bottom - area_h;
     // the open-chat panel rises from behind the bottom bar (and sinks when closed)
     const float k = side ? 1.f : chat_open_anim.pos / 100.f;
+    // light theme: the open/docked chat sits on a light panel, so its white
+    // bits (timestamps, ids, quotes, the reply arrow, hover) turn dark there
+    const bool on_light = prefs.light_theme && k > 0.5f;
+    auto lt = [&](Rgba c) { return on_light ? ui(c) : c; };
     if (k > 0.001f && !side) {  // (the sidebar has its own floating panel)
       // A panel like the dialogs', so open chat stands out from the room behind it:
       // rounded all round, with a light border and a shadow. It rises from
@@ -3608,38 +5781,101 @@ struct App::Impl {
       batch.rring(pr, S(8), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, uint8_t(55 * k)}));
       batch.flush(ren);
       SDL_SetRenderClipRect(ren, nullptr);
+      // its settings' switches along the top (Settings → Chat); not while the
+      // room's chat fades (that draws offscreen)
+      if (k > 0.99f && prefs.chat_toggles_float && room_chat_k >= 0.999f) {
+        float th = 0;
+        const FRect tr{pr.x + view_off, pr.y, pr.w - S(36), S(80)};
+        in_pane(tr, [&] { th = chat_toggles(); });
+        area_top += th;
+        area_h -= th;
+      }
+      if (k > 0.9f) {  // dock: back into a sidebar (the one it was in, else the primary)
+        const FRect db{pr.x + pr.w - S(30), pr.y + S(5), S(24), S(22)};
+        const bool dh = hit(db, Base);
+        batch.rrect(db, S(4), ui(Rgba{0xff, 0xff, 0xff, uint8_t(dh ? 45 : 18)}));
+        batch.flush(ren);
+        const auto gs = text.measure(Font::Normal, "⇥");
+        text.draw(Font::Normal, "⇥", db.x + (db.w - gs.w) / 2, db.y + (db.h - gs.h) / 2,
+                  dh ? ui(kWhite) : ui(Rgba{0xaa, 0xaa, 0xaa, 255}));
+        if (clicked(db, Base)) {
+          dock_default(Pane::Chat);
+          set_focus(&chat_input);
+        }
+      }
     }
     if (focused) {
-      if (in.wheel != 0 && (!side || in.mx < view_off)) chat_sc.target += in.wheel * S(60);
+      // not while a popup (instruments, rooms, ⋯) or dialog is open: the wheel is theirs then.
+      // Docked chat only under the mouse (a popup in the room doesn't cover it)
+      const bool wheel_ok = side ? top_layer <= Popup && in.mx >= 0 && in.mx < float(W) && in.my >= 0 && in.my < float(H)
+                                 : top_layer == Base;
+      if (in.wheel != 0 && wheel_ok) chat_sc.target += in.wheel * S(60);
       // scroll range from the real content height (cached layouts make this cheap)
       float total = 0;
-      for (const ChatLine& l : client.chat()) total += chat_line_h(l, int(cw - S(20) - kReplyCol()));
+      const ChatLine* older = nullptr;
+      for (const ChatLine& l : client.chat()) {
+        if (chat_hidden(l)) continue;
+        total += chat_discord() ? chat_line_h_discord(l, older, int(cw - S(20) - kReplyCol()))
+                                : chat_line_h(l, int(cw - S(20) - kReplyCol()));
+        older = &l;
+      }
       chat_sc.target = std::clamp(chat_sc.target, 0.f, std::max(0.f, total - area_h + S(4)));
     } else {
       chat_sc.target = 0;
     }
     chat_sc.step(anim_dt);
     const auto& chat = client.chat();
+    {  // what arrived since last frame: pushes the chat down by its height, then that slides away
+      const uint64_t newest = chat.empty() ? 0 : chat.back().seq;
+      if (newest > chat_seen_seq && chat_seen_seq != 0 && prefs.chat_slide && !prefs.reduce_motion &&
+          chat_sc.target == 0 && !prefs.chat_hide) {
+        const int wt = int(cw - S(20) - kReplyCol());
+        float add = 0;
+        for (auto it = chat.rbegin(); it != chat.rend() && it->seq > chat_seen_seq; ++it) {
+          if (chat_hidden(*it)) continue;
+          const ChatLine* older = std::next(it) != chat.rend() ? &*std::next(it) : nullptr;
+          add += chat_discord() ? chat_line_h_discord(*it, older, wt) : chat_line_h(*it, wt);
+        }
+        chat_push.pos = std::min(chat_push.pos + add, area_h);  // a burst doesn't scroll for long
+      }
+      chat_seen_seq = newest;
+      if (!prefs.chat_slide || prefs.reduce_motion) chat_push.pos = 0;
+      chat_push.target = 0;
+      // a little slower than the scroll smoothing: it reads as motion, not a jump
+      chat_push.pos += (0 - chat_push.pos) * (1 - std::exp(-anim_dt * 12));
+      if (chat_push.pos < 0.3f) chat_push.pos = 0;
+    }
     SDL_Rect clip{int(S(6)), int(area_top), int(cw), int(area_h)};
     SDL_SetRenderClipRect(ren, &clip);
-    float y = area_bottom + chat_sc.pos;
+    float y = area_bottom + chat_sc.pos + chat_push.pos;
     const int wrap_total = int(cw - S(20) - kReplyCol());
     const float quote_h = text.line_height(Font::Small) + S(1);
     const bool mouse_in_area = in.mx >= S(6) && in.mx < S(6) + cw && in.my >= area_top && in.my < area_bottom;
     auto it = chat.rbegin();
     if (prefs.chat_hide && !focused) it = chat.rend();  // "Hide chat": only the input box stays
+    int from_end = 0;  // 1 for the newest message
+    const bool dc = chat_discord();
+    float gap_below = S(2);  // under this message (Discord style: small inside a group, wide between)
     for (; it != chat.rend() && (y > area_top || !jump_to.empty()); ++it) {
       const ChatLine& l = *it;
+      if (chat_hidden(l)) continue;
+      from_end++;
+      const ChatLine* older = std::next(it) != chat.rend() ? &*std::next(it) : nullptr;
+      const bool grouped = dc && chat_grouped(l, older);  // under the sender's previous message: no avatar or name
+      const float av = dc ? kAvatarCol() : 0.f;
       const float pre_w = chat_prefix_w(l);
       auto ns = chat_name_size(l);
+      const float name_w = ns.w;
       ns.w += pre_w;
-      const bool below = chat_body_below(ns.w, wrap_total);
-      const int wrap = chat_body_wrap(ns.w, wrap_total);
+      const bool below = dc || chat_body_below(ns.w, wrap_total);
+      const int wrap = dc ? std::max(int(S(40)), wrap_total - int(av)) : chat_body_wrap(ns.w, wrap_total);
       const auto bs = chat_body(l, 0, 0, wrap, 1, false, false);
       const bool quoted = !l.reply_to.empty();
-      const float body_h = below ? ns.h + bs.h : std::max(ns.h, bs.h);
+      const float head_h = grouped ? 0.f : ns.h;
+      const float body_h = below ? head_h + bs.h : std::max(ns.h, bs.h);
       const float lh = body_h + (quoted ? quote_h : 0);
-      y -= lh + S(2);
+      y -= lh + gap_below;
+      gap_below = dc ? (grouped ? S(1) : S(10)) : S(2);
       if (!jump_to.empty() && l.id == jump_to) {  // bring the replied-to message into view
         chat_sc.target = std::max(0.f, chat_sc.target + (area_top + area_h * 0.35f) - y);
         flash_seq = l.seq;
@@ -3648,17 +5884,19 @@ struct App::Impl {
       }
       if (y > area_bottom || y + lh < area_top) continue;  // not visible
       const float x = S(12) + kReplyCol();  // the reply button sits in the column to the left
-      // closed chat: older lines fade out toward the top, like the site
+      // closed chat: like the site (chat.ts), each message is 0.03 fainter than
+      // the one after it, the newest at 0.97; past the 50th they're hidden
+      // (#chat li { opacity: 0 }). Open chat shows them all fully.
       float fade = 1;
-      if (!focused) fade = std::clamp((y + lh - area_top) / (area_h * 0.6f), 0.f, 1.f);
-      if (fade <= 0.02f) continue;
+      if (!focused) fade = from_end <= 50 ? std::max(0.f, 1.f - 0.03f * float(from_end)) : 0.f;
+      if (fade <= 0) continue;
       auto alpha = [&](Rgba c) {
         c.a = uint8_t(float(c.a) * fade);
         return c;
       };
       const float by = y + (quoted ? quote_h : 0);
-      const float bx = below ? x + S(10) : x + ns.w + S(6);
-      const float body_y = below ? by + ns.h : by;
+      const float bx = dc ? x + av : below ? x + S(10) : x + ns.w + S(6);
+      const float body_y = below ? by + head_h : by;
       const bool can_reply = !l.system && !l.id.empty() && client.online() && !l.dm_others;  // like the site: no reply to others' DMs
       // the hover target: the whole row with chat open, just the text when closed
       const float content_w = below ? std::max(ns.w, bx - x + bs.w) : bx - x + bs.w;
@@ -3669,7 +5907,7 @@ struct App::Impl {
       const float hk = hover_k(uint64_t(l.seq) * 131ull + 14, hov);
       if (hk > 0 || target || flash > 0) {
         uint8_t a = uint8_t(std::max({18.f * hk, target ? 30.f : 0.f, 70 * flash}));
-        batch.rrect(row, S(3), {0xff, 0xff, 0xff, a});
+        batch.rrect(row, S(3), lt({0xff, 0xff, 0xff, a}));
         if (target) batch.rect(row.x, row.y, S(3), row.h, reply.color);  // accent on the message being answered
         batch.flush(ren);
       }
@@ -3678,7 +5916,7 @@ struct App::Impl {
         std::string q = orig ? (orig->author_name.empty() ? std::string("?") : orig->author_name) + ": " +
                                    snippet(plain_preview(*orig))
                              : std::string("original message not loaded");
-        const float qx = x + S(16);
+        const float qx = x + (dc ? av : S(16));
         const auto qs = text.measure(Font::Small, q);
         FRect qr{qx - S(2), y, qs.w + S(4), quote_h};
         const bool qh = orig && qr.contains(in.mx, in.my) && top_layer == Base;
@@ -3692,7 +5930,7 @@ struct App::Impl {
           const float o = std::max(1.f, std::round(S(1)));
           text.draw(Font::Small, q, qx + o, y + o, alpha(chat_shadow_for({})), 0, true);
         }
-        text.draw(Font::Small, q, qx, y, alpha(qh ? Rgba{0xff, 0xff, 0xff, 255} : Rgba{0xa0, 0xa0, 0xa0, 255}));
+        text.draw(Font::Small, q, qx, y, alpha(lt(qh ? Rgba{0xff, 0xff, 0xff, 255} : Rgba{0xa0, 0xa0, 0xa0, 255})));
         if (qh) want_hand = true;
         if (qh && in.pressed && !in.consumed) {  // jump to the original
           in.consumed = true;
@@ -3700,15 +5938,31 @@ struct App::Impl {
           if (focus != &chat_input) set_focus(&chat_input);
         }
       }
-      if (text_shadow_k() > 0) {  // like the site: text-shadow 1px 1px, #888 (#aaa while chatting), keeps dark names readable
+      if (dc) {  // Discord-like: avatar, then the name with the time and id dimmed after it, the text below
         const float o = std::max(1.f, std::round(S(1)));
-        draw_chat_prefix(l, x + o, by + o, alpha(chat_shadow_for({})), alpha(chat_shadow_for({})), true);
-        draw_chat_name(l, x + pre_w + o, by + o, alpha, true);
-        chat_body(l, bx + o, body_y + o, wrap, fade, true, true);
+        const float nx = x + av, px = nx + name_w + S(8);
+        const Rgba meta = lt(Rgba{0x99, 0x99, 0x9e, 255});
+        if (!grouped) draw_chat_avatar(l, x + S(2), by + S(1), av - S(10), fade);
+        if (text_shadow_k() > 0) {
+          if (!grouped) draw_chat_name(l, nx + o, by + o, alpha, true);
+          chat_body(l, bx + o, body_y + o, wrap, fade, true, true);
+        }
+        if (!grouped) {
+          draw_chat_name(l, nx, by, alpha, false);
+          draw_chat_prefix(l, px, by, alpha(meta), alpha(meta), false);
+        }
+        chat_body(l, bx, body_y, wrap, fade, true, false);
+      } else {
+        if (text_shadow_k() > 0) {  // like the site: text-shadow 1px 1px, #888 (#aaa while chatting), keeps dark names readable
+          const float o = std::max(1.f, std::round(S(1)));
+          draw_chat_prefix(l, x + o, by + o, alpha(chat_shadow_for({})), alpha(chat_shadow_for({})), true);
+          draw_chat_name(l, x + pre_w + o, by + o, alpha, true);
+          chat_body(l, bx + o, body_y + o, wrap, fade, true, true);
+        }
+        draw_chat_prefix(l, x, by, alpha(lt(kWhite)), alpha(lt(kWhite)), false);  // timestamp and id in white (dark on light)
+        draw_chat_name(l, x + pre_w, by, alpha, false);
+        chat_body(l, bx, body_y, wrap, fade, true, false);  // links/spoilers take their clicks first
       }
-      draw_chat_prefix(l, x, by, alpha(kWhite), alpha(kWhite), false);  // timestamp and id in white
-      draw_chat_name(l, x + pre_w, by, alpha, false);
-      chat_body(l, bx, body_y, wrap, fade, true, false);  // links/spoilers take their clicks first
       if (can_reply) {  // the reply button: always there, brighter on hover
         const float nh = text.line_height(Font::Normal);
         const FRect rb{S(9), by + (nh - S(18)) / 2, kReplyCol() - S(1), S(18)};
@@ -3716,15 +5970,20 @@ struct App::Impl {
         const float rk = hover_k(uint64_t(l.seq) * 131ull + 15, rh);
         const bool is_target = !reply.id.empty() && l.id == reply.id;
         if (rk > 0 || is_target) {
-          batch.rrect(rb, S(3), alpha({0xff, 0xff, 0xff, uint8_t(is_target ? 40 : 34 * rk)}));
+          batch.rrect(rb, S(3), alpha(lt({0xff, 0xff, 0xff, uint8_t(is_target ? 40 : 34 * rk)})));
           batch.flush(ren);
         }
         const char* ic = "↩";
         const auto is = text.measure(Font::Normal, ic);
-        const Rgba ic_c = is_target ? acc_text() : mix(Rgba{0x9a, 0x9a, 0x9a, 200}, kWhite, rk);
+        Rgba ic_c = is_target ? acc_text() : lt(mix(Rgba{0x9a, 0x9a, 0x9a, 200}, kWhite, rk));
+        // Discord style: only on the hovered message (and the one being answered)
+        const float ic_k = dc && !is_target ? std::max(rk, hk) : 1.f;
+        ic_c.a = uint8_t(float(ic_c.a) * ic_k);
         {
           const float o = std::max(1.f, std::round(S(1)));
-          text.draw(Font::Normal, ic, rb.x + (rb.w - is.w) / 2 + o, rb.y + (rb.h - is.h) / 2 + o, alpha(chat_shadow_for({})), 0, true);
+          Rgba sc = chat_shadow_for({});
+          sc.a = uint8_t(float(sc.a) * ic_k);
+          text.draw(Font::Normal, ic, rb.x + (rb.w - is.w) / 2 + o, rb.y + (rb.h - is.h) / 2 + o, alpha(sc), 0, true);
         }
         text.draw(Font::Normal, ic, rb.x + (rb.w - is.w) / 2, rb.y + (rb.h - is.h) / 2, alpha(ic_c));
         if (rh) want_hand = true;
@@ -3769,7 +6028,7 @@ struct App::Impl {
       if (clicked(xb, Base)) reply = {};
     }
     FRect ir{S(10), input_y, cw - S(8), input_h};
-    anchors["chat"] = {ir.x - view_off * float(side), ir.y, ir.w, ir.h};  // in main-view coordinates
+    anchors["chat"] = side ? to_main(ir) : ir;  // in main-view coordinates
     if (focus == &chat_input) {
       std::string ph = dm_target.empty() ? "You can chat with this thing." : "DM to " + dm_target_name;
       field(ir, chat_input, Base, false, ph, true);
@@ -3877,13 +6136,14 @@ struct App::Impl {
   }
 
   void draw_bottom_bar() {
-    const float bar_h = S(40);
-    const float y = float(H) - bar_h;
+    const float bar_h = S(kBarH);
+    const float y = bar_y();
     batch.rect(0, y, float(W), bar_h, room_color2());  // like the site: solid color2
     batch.flush(ren);
     float x = S(8);
     // contents sit a little above center: clear of the note quota bar along the bottom edge
-    const float lift = S(2);
+    // on top, mirrored: a little below center, the same gaps upside down
+    const float lift = prefs.bar_top ? -S(2) : S(2);
     const float bh = S(26), by = y + (bar_h - bh) / 2 - lift;
     auto btn = [&](std::string_view label, bool enabled = true, bool active = false, const char* id = nullptr,
                    const SiteImg* ic = nullptr) {
@@ -3902,11 +6162,7 @@ struct App::Impl {
       for (int n = 0; n < 40; n++) i = utf8_next(room, i);
       room = room.substr(0, i) + "…";
     }
-    if (const SiteImg* ci = icon("chat")) {
-      if (btn("Chat", true, chat_sidebar, "chat-sidebar-btn", ci)) set_chat_sidebar(!chat_sidebar);
-    } else if (btn("◧ Chat", true, chat_sidebar, "chat-sidebar-btn")) {
-      set_chat_sidebar(!chat_sidebar);
-    }
+    if (btn("◧ Sidebar", true, docks[0].open, "chat-sidebar-btn")) toggle_dock(0);
     {  // back / forward through the rooms visited
       const bool can_back = client.online() && room_hist_i > 0;
       const bool can_fwd = client.online() && room_hist_i + 1 < int(room_hist.size());
@@ -3966,14 +6222,15 @@ struct App::Impl {
       SDL_SetRenderClipRect(ren, nullptr);
     }
     if (client.online() && clicked(rr, Base)) {
-      room_list_open = !room_list_open;
-      if (room_list_open && focus == &chat_input) set_focus(nullptr);  // typed text stays for later
-      room_sc.reset();
-      client.subscribe_room_list(room_list_open);
+      if (!show_docked(Pane::Rooms)) {  // docked: brings the Rooms panel up instead
+        room_list_open = !room_list_open;
+        if (room_list_open && focus == &chat_input) set_focus(nullptr);  // typed text stays for later
+        room_sc.reset();
+      }
     }
-    // the plain buttons: New Room, Play Alone, MIDI, Settings, the room's
-    // (Room Settings, Drop Crown), Sustain, the sound, then staff buttons; laid
-    // out below, the ones that don't fit go in the "⋯" menu
+    // the plain buttons, in groups: the room (New Room, Play Alone, Room
+    // Settings, Drop Crown), playing (MIDI, Sustain, the sound), then Settings.
+    // Those that don't fit go in the "⋯" menu, with People and the staff buttons.
     std::vector<BarItem> items;
     items.push_back({"New Room...", client.online(), false, "new-room-btn", [this](float) { open_modal(Modal::NewRoom); }});
     const bool live = client.online() || client.status() == MppClient::Status::Connecting;
@@ -3981,14 +6238,19 @@ struct App::Impl {
                        if (live) play_alone();
                        else require_ack(client.options().url, [this] { client.connect(client.options()); });
                      }});
-    if (midi.available())
-      items.push_back({"MIDI In/Out", true, midi_dialog_open(), "midi-btn", [this](float) { toggle_midi_dialog(); }});
-    items.push_back({"Settings", true, false, "settings-btn", [this](float) { open_modal(Modal::Settings); }});
     if (client.is_owner() || (client.online() && client.has_permission("chsetAnywhere")))
-      items.push_back({"Room Settings", true, false, "room-settings-btn", [this](float) { open_modal(Modal::RoomSettings); }});
+      items.push_back({"Room Settings", true, pane_shown(Pane::RoomSettings), "room-settings-btn",
+                       [this](float) { toggle_pane(Pane::RoomSettings); }});
     if (client.is_owner()) items.push_back({"Drop Crown", true, false, nullptr, [this](float) { client.give_crown(""); }});
+    if (midi.available())
+      items.push_back({"MIDI In/Out", true, midi_dialog_open() || pane_shown(Pane::Midi), "midi-btn",
+                       [this](float) {
+                         if (docked(Pane::Midi)) toggle_pane(Pane::Midi);
+                         else toggle_midi_dialog();
+                       },
+                       1});
     items.push_back({client.auto_sustain() ? "Sustain: auto" : "Sustain: pedal", true, client.auto_sustain(), nullptr,
-                     [this](float) { client.set_auto_sustain(!client.auto_sustain()); }});
+                     [this](float) { client.set_auto_sustain(!client.auto_sustain()); }, 1});
     if (audio.is_open()) {
       std::string sn = audio.sound_name();
       if (utf8_count(sn) > 26) {
@@ -4003,34 +6265,53 @@ struct App::Impl {
                          sound_anchor_x = bx;
                          sound_sc.reset();
                          if (sound_list_open) sf_files = AudioOut::find_soundfonts();
-                       }});
+                       },
+                       1});
     }
-    if (client.online()) {  // staff buttons, last,, only with the permission
+    items.push_back({"Settings", true, pane_shown(Pane::Settings), "settings-btn",
+                     [this](float) { toggle_pane(Pane::Settings); }, 2});
+    // always in the menu: People, and for staff the Admin panel and its buttons
+    items.push_back({"People", true, pane_shown(Pane::People), "people-btn", [this](float) { toggle_pane(Pane::People); }, 3, true});
+    items.push_back({"Log", true, pane_shown(Pane::Log), "log-btn", [this](float) { toggle_pane(Pane::Log); }, 3, true});
+    if (client.online()) {
       const auto& cs = client.channel().settings;
+      if (is_staff())
+        items.push_back({"Admin Panel", true, pane_shown(Pane::Admin), "admin-btn", [this](float) { toggle_pane(Pane::Admin); }, 3, true});
       if (client.has_permission("clearChat"))
         items.push_back({"Clear Chat", true, false, "clearchat-btn", [this](float) {
                            ask("Clear chat", "Are you sure you want to clear chat?", nullptr,
                                [this](const std::string&) { client.clear_chat(); });
-                         }});
+                         }, 3, true});
       if (!cs.lobby && !client.is_owner() &&
           (client.has_permission("chownAnywhere") || (!cs.owner_id.empty() && cs.owner_id == client.own_user_id())))
-        items.push_back({"Get Crown", true, false, "getcrown-btn", [this](float) { client.give_crown(client.own_id()); }});
+        items.push_back({"Get Crown", true, false, "getcrown-btn", [this](float) { client.give_crown(client.own_id()); }, 3, true});
       if (client.has_permission("vanish")) {
         const Participant* me = client.own();
         const bool v = me && me->vanished;
-        items.push_back({v ? "Unvanish" : "Vanish", true, v, "vanish-btn", [this, v](float) { client.set_vanish(!v); }});
+        items.push_back({v ? "Unvanish" : "Vanish", true, v, "vanish-btn", [this, v](float) { client.set_vanish(!v); }, 3, true});
       }
     }
+    std::vector<BarItem> menu_only;
+    for (auto& it : items)
+      if (it.menu_only) menu_only.push_back(std::move(it));
+    std::erase_if(items, [](const BarItem& it) { return it.menu_only; });
 
     // Right side: the volume (the connection status is in the top-right corner).
     // As the window narrows: the slider shrinks, then buttons move into "⋯",
     // and finally the volume does too. Nothing ever lands on the names.
-    const float right = float(W) - S(10), gap = S(6);
-    std::vector<float> iw;
+    // far right: the secondary sidebar's toggle
+    {
+      const FRect r2{float(W) - S(8) - bh, by, bh, bh};
+      anchors["sidebar2-btn"] = r2;
+      if (button(r2, "◨", Base, true, docks[1].open)) toggle_dock(1);
+    }
+    const float right = float(W) - S(10) - bh - S(8), gap = S(6), group_gap = S(13);
+    std::vector<float> iw, lead;  // widths, and the space before each (more between groups)
     float total = 0;
-    for (auto& it : items) {
-      iw.push_back(button_w(it.label, bar_icon(it)));
-      total += iw.back() + gap;
+    for (size_t i = 0; i < items.size(); i++) {
+      iw.push_back(button_w(items[i].label, bar_icon(items[i])));
+      lead.push_back(i > 0 && items[i].group != items[i - 1].group ? group_gap : 0.f);
+      total += lead.back() + iw.back() + gap;
     }
     const bool has_vol = audio.is_open();
     const float more_w = text.measure(Font::Normal, "⋯").w + S(24);
@@ -4050,18 +6331,24 @@ struct App::Impl {
       }
       n_fit = 0;
       float cx = x;
-      while (n_fit < items.size() && cx + iw[n_fit] <= lim) cx += iw[n_fit++] + gap;
+      while (n_fit < items.size() && cx + lead[n_fit] + iw[n_fit] <= lim) cx += lead[n_fit] + iw[n_fit] + gap, n_fit++;
     }
     more_items.clear();
     more_has_volume = has_vol && !show_vol;
     for (size_t i = 0; i < items.size(); i++) {
       if (i < n_fit) {
+        if (lead[i] > 0) {  // a separator between groups
+          batch.rect(x + (lead[i] - gap) / 2 - S(0.5f), by + S(5), std::max(1.f, S(1)), bh - S(10), {0xff, 0xff, 0xff, 60});
+          batch.flush(ren);
+          x += lead[i];
+        }
         const float bx = x;
         if (btn(items[i].label, items[i].enabled, items[i].active, items[i].id, bar_icon(items[i]))) items[i].act(bx);
       } else {
         more_items.push_back(std::move(items[i]));
       }
     }
+    for (auto& it : menu_only) more_items.push_back(std::move(it));
     if (!more_items.empty() || more_has_volume) {
       FRect r{x, by, more_w, bh};
       more_rect = r;
@@ -4099,74 +6386,40 @@ struct App::Impl {
       quota_shown = quota_from + (quota_to - quota_from) * t;
     }
     const float qh = std::max(2.f, S(3));
-    batch.rect(0, float(H) - qh, float(W), qh, {0xff, 0x88, 0x00, 255});
-    batch.rect(0, float(H) - qh, float(W) * quota_shown, qh, {0xff, 0xdd, 0x00, 255});
+    const float qy = float(H) - qh;  // along the window's bottom edge, wherever the bar is
+    batch.rect(0, qy, float(W), qh, {0xff, 0x88, 0x00, 255});
+    batch.rect(0, qy, float(W) * quota_shown, qh, {0xff, 0xdd, 0x00, 255});
     batch.flush(ren);
   }
 
-  void draw_room_list() {
-    std::optional<Text::NoShadow> light_ns;
-    if (prefs.light_theme) light_ns.emplace(text);  // no #444 smear under dark text
-    // unrolls up out of the bottom bar (~220 ms) and collapses back down (~180 ms)
-    if (prefs.reduce_motion) room_k = room_list_open ? 1.f : 0.f;
-    else if (room_list_open) room_k = std::min(1.f, room_k + anim_dt / 0.22f);
-    else room_k = std::max(0.f, room_k - anim_dt / 0.18f);
-    if (room_k <= 0) return;
-    const float ek = room_list_open ? 1 - (1 - room_k) * (1 - room_k) * (1 - room_k)  // ease-out cubic
-                                    : room_k * room_k * (3 - 2 * room_k);            // smoothstep down
-    // while collapsing it is only a picture: no hovers or clicks
-    struct InputGuard {  // blocks input for this function only, then puts it back
-      bool& c;
-      bool was, active;
-      ~InputGuard() {
-        if (active) c = was;
-      }
-    } guard{in.consumed, in.consumed, !room_list_open};
-    if (!room_list_open) in.consumed = true;
+  // The rooms, lobbies first then by player count, in `area`; click one to go
+  // there (returns true). The popup and the docked Rooms panel both use it.
+  // The server sends hidden rooms only to those allowed to see them (staff);
+  // "Hide hidden rooms" leaves them out of the list (for screensharing).
+  bool room_listed(const ChannelInfo& r) const { return r.settings.visible || !prefs.hide_hidden_rooms; }
+  bool room_rows(const FRect& area, int L, Smooth& sc, bool popup, const SDL_Rect* clip_in = nullptr) {
+    (void)popup;
     std::vector<const ChannelInfo*> rooms;
     for (auto& r : client.rooms())
-      rooms.push_back(&r);  // the server sends hidden rooms only to those allowed to see them (admins)
+      if (room_listed(r)) rooms.push_back(&r);
     std::stable_sort(rooms.begin(), rooms.end(), [](auto* a, auto* b) {
       if (a->settings.lobby != b->settings.lobby) return a->settings.lobby;
       return a->count > b->count;
     });
     const float rh = S(26);
-    const float bar_h = S(40);
-    const float head_h = S(28);
-    const float w = std::min(S(360), float(W) - S(16));
-    const float maxh = float(H) - bar_h - S(60);
-    const float full_h = std::min(maxh, head_h + std::max(rh, float(rooms.size()) * rh) + S(6));
-    const float h = std::max(1.f, std::round(full_h * ek));  // the visible height; the bottom edge stays put
-    FRect box{S(8), float(H) - bar_h - h - S(4), w, h};
-    // everything is laid out for the full height and clipped to what's shown
-    auto clip_to_box = [&](SDL_Rect r) {
-      const int top = std::max(r.y, int(box.y)), bot = std::min(r.y + r.h, int(box.y + box.h));
-      r.y = top;
-      r.h = std::max(0, bot - top);
-      return r;
-    };
-    const SDL_Rect box_clip = clip_to_box({int(box.x), int(box.y), int(box.w) + 1, int(box.h) + 1});
-    SDL_SetRenderClipRect(ren, &box_clip);
-    batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});  // shadow
-    batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
-    batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
-    batch.rect(box.x + S(1), box.y + head_h - S(1), box.w - S(2), std::max(1.f, S(1)), ui(Rgba{0x3a, 0x3a, 0x3a, 255}));
-    batch.flush(ren);
+    const FRect box = area;
+    const float list_top = area.y, list_h = area.h;
     const Rgba dim = ui(Rgba{0x99, 0x99, 0x99, 255});
     const float th = text.line_height(Font::Normal);
-    text.draw(Font::Bold, "Rooms", box.x + S(10), box.y + (head_h - text.line_height(Font::Bold)) / 2, ui(kWhite));
-    {
-      const std::string n = std::to_string(rooms.size());
-      text.draw(Font::Small, n, box.x + box.w - S(10) - text.measure(Font::Small, n).w,
-                box.y + (head_h - text.line_height(Font::Small)) / 2, dim);
-    }
-    const float list_top = box.y + head_h, list_h = full_h - head_h - S(3);
     const float content = float(rooms.size()) * rh;
-    if (in.wheel != 0 && box.contains(in.mx, in.my)) room_sc.target -= in.wheel * rh * 3;
-    room_sc.target = std::clamp(room_sc.target, 0.f, std::max(0.f, content - list_h));
-    room_sc.step(anim_dt);
-    const float room_scroll = room_sc.pos;
-    const SDL_Rect clip = clip_to_box({int(box.x), int(list_top), int(box.w), int(list_h)});
+    if (in.wheel != 0 && area.contains(in.mx, in.my)) {
+      sc.target -= in.wheel * rh * 3;
+      in.wheel = 0;  // don't also scroll whatever is underneath
+    }
+    sc.target = std::clamp(sc.target, 0.f, std::max(0.f, content - list_h));
+    sc.step(anim_dt);
+    const float room_scroll = sc.pos;
+    const SDL_Rect clip = clip_in ? *clip_in : SDL_Rect{int(area.x), int(area.y), int(area.w), int(area.h)};
     SDL_SetRenderClipRect(ren, &clip);
     float y = list_top + S(2) - room_scroll;
     if (rooms.empty()) text.draw(Font::Normal, "Loading rooms...", box.x + S(10), y + (rh - th) / 2, dim);
@@ -4179,7 +6432,7 @@ struct App::Impl {
       if (y + rh >= list_top && y <= list_top + list_h) {
         FRect row{box.x + S(3), y, box.w - S(6), rh};
         const bool cur = r->id == client.channel().id;
-        const bool hov = hit(row, Popup) && row.y + rh / 2 >= list_top && row.y + rh / 2 <= list_top + list_h;
+        const bool hov = hit(row, L) && row.y + rh / 2 >= list_top && row.y + rh / 2 <= list_top + list_h;
         const float hk = hover_k(src_hash(r->id) * 31ull + 4, hov);
         if (cur) batch.rrect(row, S(2), mix(acc_dim(0.22f), acc_dim(0.45f), hk));
         else if (hk > 0) batch.rrect(row, S(2), fade_in(acc_dim(0.45f), hk));
@@ -4218,14 +6471,127 @@ struct App::Impl {
           }
           SDL_SetRenderClipRect(ren, &clip);
         }
-        if (clicked(row, Popup) && row.y + rh / 2 >= list_top) {
+        if (clicked(row, L) && row.y + rh / 2 >= list_top) {
           client.set_channel(r->id);
-          close_popups();
           SDL_SetRenderClipRect(ren, nullptr);
-          return;
+          return true;
         }
       }
       y += rh;
+    }
+    batch.flush(ren);
+    SDL_SetRenderClipRect(ren, nullptr);
+    return false;
+  }
+
+  void draw_room_list() {
+    std::optional<Text::NoShadow> light_ns;
+    if (prefs.light_theme) light_ns.emplace(text);  // no #444 smear under dark text
+    // unrolls up out of the bottom bar (~220 ms) and collapses back down (~180 ms)
+    if (prefs.reduce_motion) room_k = room_list_open ? 1.f : 0.f;
+    else if (room_list_open) room_k = std::min(1.f, room_k + anim_dt / 0.22f);
+    else room_k = std::max(0.f, room_k - anim_dt / 0.18f);
+    if (room_k <= 0) return;
+    const float ek = room_list_open ? 1 - (1 - room_k) * (1 - room_k) * (1 - room_k)  // ease-out cubic
+                                    : room_k * room_k * (3 - 2 * room_k);            // smoothstep down
+    // while collapsing it is only a picture: no hovers or clicks
+    struct InputGuard {  // blocks input for this function only, then puts it back
+      bool& c;
+      bool was, active;
+      ~InputGuard() {
+        if (active) c = was;
+      }
+    } guard{in.consumed, in.consumed, !room_list_open};
+    if (!room_list_open) in.consumed = true;
+    std::vector<const ChannelInfo*> rooms;
+    for (auto& r : client.rooms())
+      if (room_listed(r)) rooms.push_back(&r);
+    std::stable_sort(rooms.begin(), rooms.end(), [](auto* a, auto* b) {
+      if (a->settings.lobby != b->settings.lobby) return a->settings.lobby;
+      return a->count > b->count;
+    });
+    const float rh = S(26);
+    const float bar_h = S(40);
+    const float head_h = S(28);
+    const float w = std::min(S(360), float(W) - S(16));
+    const float maxh = float(H) - bar_h - S(60);
+    // the height: fits the rooms unless its top edge was dragged (double-click: fit again)
+    const float minh = std::min(maxh, head_h + 3 * rh + S(6));
+    if (room_drag) {
+      if (!in.held || !room_list_open) {
+        room_drag = false;
+        cfg.set("room_list_h", std::to_string(room_list_h));
+        if (opt.persist) cfg.save();
+      } else {
+        const float dy = prefs.bar_top ? in.my - room_drag_y0 : room_drag_y0 - in.my;  // its far edge follows the mouse
+        room_list_h = std::clamp(room_drag_h0 + dy, minh, maxh) / S(1);
+      }
+    }
+    const float fit_h = head_h + std::max(rh, float(rooms.size()) * rh) + S(6);
+    const float full_h = std::clamp(room_list_h > 0 ? S(room_list_h) : fit_h, minh, std::max(minh, maxh));
+    const float h = std::max(1.f, std::round(full_h * ek));  // the visible height; the edge by the bar stays put
+    FRect box{S(8), prefs.bar_top ? bar_h + S(4) : float(H) - bar_h - h - S(4), w, h};
+    // everything is laid out for the full height and clipped to what's shown
+    auto clip_to_box = [&](SDL_Rect r) {
+      const int top = std::max(r.y, int(box.y)), bot = std::min(r.y + r.h, int(box.y + box.h));
+      r.y = top;
+      r.h = std::max(0, bot - top);
+      return r;
+    };
+    const SDL_Rect box_clip = clip_to_box({int(box.x), int(box.y), int(box.w) + 1, int(box.h) + 1});
+    SDL_SetRenderClipRect(ren, &box_clip);
+    batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});  // shadow
+    batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
+    batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
+    batch.rect(box.x + S(1), box.y + head_h - S(1), box.w - S(2), std::max(1.f, S(1)), ui(Rgba{0x3a, 0x3a, 0x3a, 255}));
+    {  // the far edge (top, or bottom with the bar on top): drag to resize; a grip in the middle shows where
+      const FRect edge = prefs.bar_top ? FRect{box.x, box.y + box.h - S(6), box.w, S(10)} : FRect{box.x, box.y - S(4), box.w, S(10)};
+      room_edge_r = room_list_open && room_k >= 1 ? edge : FRect{};
+      room_list_full_h = full_h;
+      const bool over = room_list_open && room_k >= 1 && edge.contains(in.mx, in.my) && top_layer <= Popup && !in.consumed;
+      if (over && in.pressed) {
+        in.consumed = true;
+        if (now_ms - room_edge_click_t < 350) {  // double-click: fit the rooms again
+          room_list_h = 0;
+          room_edge_click_t = -1e9;
+          cfg.set("room_list_h", "0");
+          if (opt.persist) cfg.save();
+        } else {
+          room_drag = true;
+          room_drag_y0 = in.my;
+          room_drag_h0 = full_h;
+          room_edge_click_t = now_ms;
+        }
+      }
+      if (over || room_drag) want_resize_ns = true;
+      const float gw = S(28), gh = std::max(2.f, S(3));
+      batch.rrect({box.x + (box.w - gw) / 2, prefs.bar_top ? box.y + box.h - S(3) - gh : box.y + S(3), gw, gh}, gh / 2,
+                  ui(Rgba{0xff, 0xff, 0xff, uint8_t(room_drag ? 170 : over ? 120 : 45)}));
+    }
+    batch.flush(ren);
+    const Rgba dim = ui(Rgba{0x99, 0x99, 0x99, 255});
+    text.draw(Font::Bold, "Rooms", box.x + S(10), box.y + (head_h - text.line_height(Font::Bold)) / 2, ui(kWhite));
+    {  // ⇥ docks it in a sidebar; its title also drags it into one (below the resize edge)
+      const FRect db{box.x + box.w - S(32), box.y + S(4), S(26), head_h - S(7)};
+      if (dock_button(db, room_list_open && room_k >= 1 ? int(Popup) : -1)) {
+        dock_default(Pane::Rooms);
+        SDL_SetRenderClipRect(ren, nullptr);
+        return;
+      }
+      if (room_list_open && room_k >= 1) {
+        const FRect tr{box.x, box.y + S(6), box.w - S(80), head_h - S(6)};
+        if (clicked(tr, Popup)) pdrag = {true, false, Pane::Rooms, tr.x + view_off + S(10), in.my};
+      }
+      const std::string n = std::to_string(rooms.size());
+      text.draw(Font::Small, n, db.x - S(8) - text.measure(Font::Small, n).w,
+                box.y + (head_h - text.line_height(Font::Small)) / 2, dim);
+    }
+    const float list_top = box.y + head_h, list_h = full_h - head_h - S(3);
+    const SDL_Rect clip = clip_to_box({int(box.x), int(list_top), int(box.w), int(list_h)});
+    if (room_rows({box.x, list_top, box.w, list_h}, Popup, room_sc, true, &clip)) {
+      close_popups();
+      SDL_SetRenderClipRect(ren, nullptr);
+      return;
     }
     batch.flush(ren);
     SDL_SetRenderClipRect(ren, nullptr);
@@ -4392,7 +6758,7 @@ struct App::Impl {
     const float list_full = float(rows.size()) * rh;
     const float h = std::min(float(H) - bar_h - S(60), head_h + list_full + foot_h + S(4));
     FRect box{std::clamp(sound_anchor_x, S(8), std::max(S(8), float(W) - w - S(8))),
-              float(H) - bar_h - h - S(4) + (1 - appear(sound_open_t)) * S(14), w, h};
+              bar_popup_y(h, appear(sound_open_t), 14), w, h};
     batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});  // shadow
     batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
     batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
@@ -4405,7 +6771,10 @@ struct App::Impl {
       volume_control(box.x + box.w - S(10) - volume_control_w(tw), box.y + head_h / 2, tw, Popup, 2);
     }
     const float list_top = box.y + head_h, list_h = h - head_h - foot_h - S(2);
-    if (in.wheel != 0 && box.contains(in.mx, in.my)) sound_sc.target -= in.wheel * rh * 3;
+    if (in.wheel != 0 && box.contains(in.mx, in.my)) {
+      sound_sc.target -= in.wheel * rh * 3;
+      in.wheel = 0;  // don't also scroll whatever is underneath
+    }
     sound_sc.target = std::clamp(sound_sc.target, 0.f, std::max(0.f, list_full - list_h));
     sound_sc.step(anim_dt);
     SDL_Rect clip{int(box.x), int(list_top), int(box.w), int(list_h)};
@@ -4460,14 +6829,14 @@ struct App::Impl {
     if (!more_open) return;
     std::optional<Text::NoShadow> light_ns;
     if (prefs.light_theme) light_ns.emplace(text);
-    const float rh = S(28), pad = S(4), bar_h = S(40);
+    const float rh = S(28), pad = S(4);
     float w = S(200);
     for (auto& it : more_items)
       w = std::max(w, text.measure(Font::Normal, it.label).w + S(28) + (bar_icon(it) ? S(21) : 0));
     w = std::min(w, float(W) - S(16));
     const float h = pad * 2 + rh * float(more_items.size()) + (more_has_volume ? S(36) : 0);
     FRect box{std::clamp(more_rect.x + more_rect.w - w, S(8), std::max(S(8), float(W) - w - S(8))),
-              float(H) - bar_h - h - S(4) + (1 - appear(more_open_t)) * S(10), w, h};
+              bar_popup_y(h, appear(more_open_t)), w, h};
     batch.rrect({box.x + S(2), box.y + S(4), box.w, box.h}, S(8), {0, 0, 0, 70});  // shadow
     batch.rrect(box, S(8), ui(Rgba{0x1c, 0x1c, 0x1c, 245}));
     batch.rring(box, S(8), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
@@ -4510,9 +6879,18 @@ struct App::Impl {
   }
 
   void open_modal(Modal m) {
-    modal = m;
+    // docked panes open in their sidebar instead of as dialogs
+    if (m == Modal::RoomSettings && show_docked(Pane::RoomSettings)) return;
+    if (m == Modal::Settings && show_docked(Pane::Settings)) {
+      f_url = client.options().url;
+      f_token = client.options().token;
+      return;
+    }
+    const Pane mp = pane_of(m);
+    const bool as_pane = (m == Modal::NewRoom || m == Modal::UserSettings || m == Modal::SiteBan) && show_docked(mp);
+    if (!as_pane) modal = m;
     menu_participant.clear();
-    const auto& st = client.channel().settings;
+    modal_dx = modal_dy = 0;
     switch (m) {
       case Modal::NewRoom:
         f_room_name.clear();
@@ -4520,13 +6898,8 @@ struct App::Impl {
         set_focus(&f_room_name);
         break;
       case Modal::RoomSettings:
-        f_visible = st.visible;
-        f_chat = st.chat;
-        f_crownsolo = st.crownsolo;
-        f_nocuss = st.no_cussing;
-        f_color = st.color;
-        f_color2 = st.color2;
-        f_limit = std::to_string(st.has_limit ? st.limit : 50);
+        rs_load();
+        rs_sc.reset();
         set_focus(nullptr);
         break;
       case Modal::Settings:
@@ -4618,7 +6991,9 @@ struct App::Impl {
     }
   }
 
-  void draw_siteban_body(float x, float y, float fw, float fh, Rgba dark) {
+  // returns the height; L: the layer (the dialog's or a panel's); title: the dialog draws its own heading here
+  float draw_siteban_body(float x, float y, float fw, float fh, Rgba dark, int L = ModalL, bool title = true) {
+    const float y0 = y;
     std::optional<Text::NoShadow> light_ns;
     if (prefs.light_theme) light_ns.emplace(text);  // no #444 smear under dark text
     // a click while the reason list is open belongs to the list (drawn last, on top)
@@ -4633,15 +7008,17 @@ struct App::Impl {
       text.draw(Font::Normal, t, x, y, dark);
       y += S(18);
     };
-    text.draw(Font::Large, "Site Ban", x, y, dark);
-    y += S(30);
+    if (title) {
+      text.draw(Font::Large, "Site Ban", x, y, dark);
+      y += S(30);
+    }
     label("User ID");
-    field({x, y, fw, fh}, f_ban_id, ModalL, false, "User's ID");
+    field({x, y, fw, fh}, f_ban_id, L, false, "User's ID");
     y += fh + S(8);
     label("Reason");
     ban_select_rect = {x, y, fw, fh};
     {
-      const bool h = hit(ban_select_rect, ModalL) && !ban_list_open;
+      const bool h = hit(ban_select_rect, L) && !ban_list_open;
       batch.rrect(ban_select_rect, S(3), mix(ui(Rgba{0x2a, 0x2a, 0x2a, 255}), ui(Rgba{0x3a, 0x3a, 0x3a, 255}), hover_k(ban_select_rect, h, 6)));
       batch.rring(ban_select_rect, S(3), std::max(1.f, S(1)), ui(Rgba{0x66, 0x66, 0x66, 255}));
       batch.flush(ren);
@@ -4649,17 +7026,17 @@ struct App::Impl {
       text.draw(Font::Normal, std::string(kBanReasons[ban_reason].second) + "", x + S(6), y + (fh - lh) / 2, dark,
                 int(fw - S(30)));
       text.draw(Font::Normal, "▾", x + fw - S(16), y + (fh - lh) / 2, dark);
-      if (!ban_list_open && clicked(ban_select_rect, ModalL)) ban_list_open = true;
+      if (!ban_list_open && clicked(ban_select_rect, L)) ban_list_open = true;
     }
     y += fh + S(4);
     const bool custom_ok = client.has_permission("siteBanAnyReason");
-    if (ban_reason == kBanCustom) field({x, y, fw, fh}, f_ban_reason, ModalL, false, "Ban reason...");
+    if (ban_reason == kBanCustom) field({x, y, fw, fh}, f_ban_reason, L, false, "Ban reason...");
     else text.draw(Font::Small, kBanReasons[ban_reason].first, x + S(2), y + S(4), ui(Rgba{0xaa, 0xaa, 0xaa, 255}), int(fw));
     (void)custom_ok;
     y += fh + S(8);
     label("Duration");
     const bool perm = ban_unit == kBanPermanent;
-    if (!perm) field({x, y, S(56), fh}, f_ban_dur, ModalL);
+    if (!perm) field({x, y, S(56), fh}, f_ban_dur, L);
     else text.draw(Font::Normal, "—", x + S(22), y + S(3), ui(Rgba{0xaa, 0xaa, 0xaa, 255}));
     {
       float ux = x + S(62);
@@ -4667,20 +7044,24 @@ struct App::Impl {
       for (int u = 0; u < 8; u++) {
         FRect ur{ux, y, uw, fh};
         const bool act = ban_unit == u;
-        const bool h = hit(ur, ModalL);
+        const bool h = hit(ur, L);
         batch.rrect(ur, S(3), act ? acc() : mix(ui(Rgba{0x2e, 0x2e, 0x2e, 255}), ui(Rgba{0x44, 0x44, 0x44, 255}), hover_k(ur, h, 7)));
         batch.flush(ren);
         const auto ts = text.measure(Font::Small, kBanUnits[u]);
         text.draw(Font::Small, kBanUnits[u], ur.x + (uw - ts.w) / 2, ur.y + (fh - ts.h) / 2, act ? ui(kWhite) : dark);
-        if (clicked(ur, ModalL)) ban_unit = u;
+        if (clicked(ur, L)) ban_unit = u;
         ux += uw + S(2);
       }
     }
     y += fh + S(8);
     label("Note");
-    field({x, y, fw, fh}, f_ban_note, ModalL, false, "Optional note for staff...");
+    field({x, y, fw, fh}, f_ban_note, L, false, "Optional note for staff...");
     y += fh + S(6);
-    if (!ban_error.empty()) text.draw(Font::Normal, ban_error, x, y, {0xd0, 0x20, 0x20, 255}, int(fw));
+    if (!ban_error.empty()) {
+      text.draw(Font::Normal, ban_error, x, y, {0xd0, 0x20, 0x20, 255}, int(fw));
+      y += text.measure(Font::Normal, ban_error, int(fw)).h;
+    }
+    return y - y0;
   }
 
   void draw_ban_reason_list() {
@@ -4718,40 +7099,67 @@ struct App::Impl {
     if (in.pressed && !in.consumed && r.contains(in.mx, in.my)) in.consumed = true;
   }
 
+  // Settings: keep the toggles; reconnect if the server or token changed
+  void apply_settings() {
+    save_prefs();
+    if (opt.persist) cfg.save();
+    if (f_url != client.options().url || f_token != client.options().token) {
+      auto o = client.options();
+      o.url = f_url;
+      o.token = f_token;
+      cfg.set("url", f_url);
+      cfg.set("token", f_token);
+      if (opt.persist) cfg.save();
+      client.connect(o);
+    }
+  }
+  // what the dialogs' (and their panels') main buttons do
+  void do_create_room() {
+    if (!f_room_name.empty()) client.create_channel(f_room_name, f_visible);
+  }
+  void do_apply_profile() {
+    Rgba c;
+    const bool color_ok = parse_hex_color(f_color, c);
+    const Participant* me = client.own();
+    if (client.online() && me) {
+      const std::string name = f_name != me->name ? f_name : "";
+      const std::string color = color_ok && to_hex(c) != me->color_hex ? to_hex(c) : "";
+      if (!name.empty() || !color.empty()) client.set_user(name, color);
+    }
+    if (color_ok) local_color = to_hex(c);
+  }
+  bool do_siteban() {  // false: ban_error says why
+    auto fail = [&](std::string e) {
+      ban_error = std::move(e);
+      return false;
+    };
+    const bool any_dur = client.has_permission("siteBanAnyDuration");
+    int64_t dur = -1;
+    if (ban_unit == kBanPermanent) {
+      if (!any_dur) return fail("You don't have permission to ban longer than 1 month.");
+    } else {
+      char* end = nullptr;
+      const double n = std::strtod(f_ban_dur.c_str(), &end);
+      if (end == f_ban_dur.c_str() || !std::isfinite(n) || n < 0) return fail("Invalid duration.");
+      const double ms = n * double(kBanUnitMs[ban_unit]);
+      if (ms > 2592000000.0 && !any_dur) return fail("You don't have permission to ban longer than 1 month.");
+      dur = int64_t(ms);
+    }
+    const std::string reason = ban_reason == kBanCustom ? f_ban_reason : kBanReasons[ban_reason].first;
+    if (reason.empty()) return fail("Please provide a reason.");
+    if (f_ban_id.empty()) return fail("Please provide a user ID.");
+    client.siteban(f_ban_id, dur, reason, f_ban_note);
+    ban_error.clear();
+    return true;
+  }
   void submit_modal() {
     if (modal == Modal::Antibot) return;  // Enter doesn't agree for you
     switch (modal) {
-      case Modal::NewRoom:
-        if (!f_room_name.empty()) {
-          client.create_channel(f_room_name, f_visible);
-        }
+      case Modal::NewRoom: do_create_room(); break;
+      case Modal::RoomSettings:
+        if (rs_can()) rs_apply();
         break;
-      case Modal::RoomSettings: {
-        ChannelSettings set = client.channel().settings;
-        set.visible = f_visible;
-        set.chat = f_chat;
-        set.crownsolo = f_crownsolo;
-        set.no_cussing = f_nocuss;
-        Rgba tmp;
-        if (parse_hex_color(f_color, tmp)) set.color = to_hex(tmp);
-        set.color2 = parse_hex_color(f_color2, tmp) ? to_hex(tmp) : "";
-        set.limit = std::clamp(std::atoi(f_limit.c_str()), 0, 99);
-        set.has_limit = true;
-        client.set_channel_settings(set);
-        break;
-      }
-      case Modal::UserSettings: {
-        Rgba c;
-        const bool color_ok = parse_hex_color(f_color, c);
-        const Participant* me = client.own();
-        if (client.online() && me) {
-          const std::string name = f_name != me->name ? f_name : "";
-          const std::string color = color_ok && to_hex(c) != me->color_hex ? to_hex(c) : "";
-          if (!name.empty() || !color.empty()) client.set_user(name, color);
-        }
-        if (color_ok) local_color = to_hex(c);
-        break;
-      }
+      case Modal::UserSettings: do_apply_profile(); break;
       case Modal::Prompt: {
         auto ok = std::move(prompt_ok);
         const std::string v = f_prompt;
@@ -4760,40 +7168,10 @@ struct App::Impl {
         if (ok) ok(v);
         return;
       }
-      case Modal::SiteBan: {
-        auto fail = [&](std::string e) { ban_error = std::move(e); };
-        const bool any_dur = client.has_permission("siteBanAnyDuration");
-        int64_t dur = -1;
-        if (ban_unit == kBanPermanent) {
-          if (!any_dur) return fail("You don't have permission to ban longer than 1 month.");
-        } else {
-          char* end = nullptr;
-          const double n = std::strtod(f_ban_dur.c_str(), &end);
-          if (end == f_ban_dur.c_str() || !std::isfinite(n) || n < 0) return fail("Invalid duration.");
-          const double ms = n * double(kBanUnitMs[ban_unit]);
-          if (ms > 2592000000.0 && !any_dur) return fail("You don't have permission to ban longer than 1 month.");
-          dur = int64_t(ms);
-        }
-        const std::string reason = ban_reason == kBanCustom ? f_ban_reason : kBanReasons[ban_reason].first;
-        if (reason.empty()) return fail("Please provide a reason.");
-        if (f_ban_id.empty()) return fail("Please provide a user ID.");
-        client.siteban(f_ban_id, dur, reason, f_ban_note);
+      case Modal::SiteBan:
+        if (!do_siteban()) return;  // the error shows in the dialog
         break;
-      }
-      case Modal::Settings: {
-        save_prefs();
-        if (opt.persist) cfg.save();
-        if (f_url != client.options().url || f_token != client.options().token) {
-          auto o = client.options();
-          o.url = f_url;
-          o.token = f_token;
-          cfg.set("url", f_url);
-          cfg.set("token", f_token);
-          if (opt.persist) cfg.save();
-          client.connect(o);
-        }
-        break;
-      }
+      case Modal::Settings: apply_settings(); break;
       case Modal::Login: {
         auto trim = [](std::string v) {
           const auto b = v.find_first_not_of(" \t\r\n\"'");
@@ -4893,61 +7271,88 @@ struct App::Impl {
   }
 
   // ---- Settings: the site's tabbed Client Settings, plus our own tabs ----
-  static constexpr const char* kSettingsTabs[] = {"Chat",  "Piano",      "MIDI", "Audio", "Performance",
-                                                  "Misc", "Appearance", "Hats", "Account"};
+  static constexpr const char* kSettingsTabs[] = {"General", "Chat",        "Room", "Sound",
+                                                  "Appearance", "Performance", "Hats", "Account"};
 
   void draw_settings() {
     std::optional<Text::NoShadow> light_ns;
     if (prefs.light_theme) light_ns.emplace(text);  // no #444 smear under dark text
-    const float ap = appear(modal_open_t, 220);
-    batch.rect(0, 0, float(W), float(H), {0, 0, 0, uint8_t(130 * ap)});
+    // docked: fills its panel, takes clicks like the other panels, no frame or close
+    const bool dk = settings_docked;
+    const int SL = dk ? int(Base) : int(ModalL);
+    const float ap = dk ? 1.f : appear(modal_open_t, 220);
+    if (!dk) batch.rect(0, 0, float(W), float(H), {0, 0, 0, uint8_t(130 * ap)});
     const float mw = std::min(S(580), float(W) - S(20)), mh = std::min(S(440), float(H) - S(20));
     FRect box{(float(W) - mw) / 2, (float(H) - mh) / 2 + (1 - ap) * S(24), mw, mh};
+    if (dk) box = {-S(4), -S(6), float(W) + S(8), float(H) + S(6)};
     const Rgba panel = ui(Rgba{0x30, 0x30, 0x32, 170}), dimtxt = ui(Rgba{0xa8, 0xa8, 0xa8, 255}), accent = acc();
+    if (!dk) {
     batch.rrect({box.x + S(3), box.y + S(5), box.w, box.h}, S(10), {0, 0, 0, uint8_t(80 * ap)});  // shadow
     batch.rrect(box, S(10), ui(Rgba{0x18, 0x18, 0x1a, 215}));  // translucent: the room shows through
     batch.rring(box, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
     batch.flush(ren);
     text.draw(Font::Large, "Settings", box.x + S(16), box.y + S(12), ui(kWhite));
+    if (dock_button({box.x + box.w - S(68), box.y + S(8), S(28), S(28)}, SL)) {
+      dock_default(Pane::Settings);
+      return;
+    }
+    if (clicked({box.x, box.y, box.w - S(76), S(42)}, SL)) pdrag = {true, false, Pane::Settings, in.mx + view_off, in.my};
     {  // close
       FRect xb{box.x + box.w - S(36), box.y + S(8), S(28), S(28)};
-      const bool xh = hit(xb, ModalL);
+      const bool xh = hit(xb, SL);
       if (xh) batch.rrect(xb, S(4), ui(Rgba{0xff, 0xff, 0xff, 25}));
       batch.flush(ren);
       const auto xs = text.measure(Font::Large, "✕");
       text.draw(Font::Large, "✕", xb.x + (xb.w - xs.w) / 2, xb.y + (xb.h - xs.h) / 2,
                 xh ? Rgba{0xff, 0x66, 0x66, 255} : Rgba{0xdd, 0x55, 0x55, 255});
-      if (clicked(xb, ModalL)) {
+      if (clicked(xb, SL)) {
         close_settings(false);
         return;
       }
     }
+    }  // !dk
     // tabs: rounded tops; the active one joins the content panel below it
-    const float tab_y = box.y + S(46), tab_h = S(30);
-    const FRect content{box.x + S(12), tab_y + tab_h, box.w - S(24), box.y + box.h - S(54) - (tab_y + tab_h)};
+    const float tab_y = dk ? box.y + S(10) : box.y + S(46), tab_h = S(30);
     const float tab_inset = S(8);  // tabs start a little in from the panel's corner
-    float tx = box.x + S(12) + tab_inset;
+    const float content_w = box.w - S(24), tabs_x0 = box.x + S(12) + tab_inset;
+    float tx = tabs_x0;
     const int ntabs = int(std::size(kSettingsTabs));
     std::vector<FRect> tabs;
     float total_w = 0;
     for (int i = 0; i < ntabs; i++) total_w += text.measure(Font::Normal, kSettingsTabs[i]).w + S(24) + S(3);
-    const float squeeze = std::min(1.f, (content.w - 2 * tab_inset + S(3)) / total_w);
-    for (int i = 0; i < ntabs; i++) {
-      const float w = (text.measure(Font::Normal, kSettingsTabs[i]).w + S(24)) * squeeze;
-      tabs.push_back({tx, tab_y, w, tab_h});
-      tx += w + S(3) * squeeze;
+    const float squeeze = std::min(1.f, (content_w - 2 * tab_inset + S(3)) / total_w);
+    float tabs_h = tab_h;
+    if (dk && squeeze < 0.9f) {  // a narrow panel: the tabs wrap onto more rows instead of squeezing
+      float ty = tab_y;
+      for (int i = 0; i < ntabs; i++) {
+        const float w = text.measure(Font::Normal, kSettingsTabs[i]).w + S(24);
+        if (tx + w > tabs_x0 + content_w - 2 * tab_inset && tx > tabs_x0) {
+          tx = tabs_x0;
+          ty += tab_h;
+        }
+        tabs.push_back({tx, ty, w, tab_h});
+        tx += w + S(3);
+      }
+      tabs_h = ty + tab_h - tab_y;
+    } else {
+      for (int i = 0; i < ntabs; i++) {
+        const float w = (text.measure(Font::Normal, kSettingsTabs[i]).w + S(24)) * squeeze;
+        tabs.push_back({tx, tab_y, w, tab_h});
+        tx += w + S(3) * squeeze;
+      }
     }
+    const FRect content{box.x + S(12), tab_y + tabs_h, content_w, box.y + box.h - S(54) - (tab_y + tabs_h)};
     // tab backgrounds are clipped at the panel's top edge so translucent layers don't overlap
     SDL_Rect tclip{int(box.x), int(tab_y), int(box.w), int(content.y - tab_y)};
     SDL_SetRenderClipRect(ren, &tclip);
     for (int i = 0; i < ntabs; i++) {
       const FRect& r = tabs[size_t(i)];
-      const bool act = i == settings_tab, h = hit(r, ModalL);
+      const bool act = i == settings_tab, h = hit(r, SL);
       const Rgba bg = act ? panel : mix(ui(Rgba{0x08, 0x08, 0x08, 120}), ui(Rgba{0x40, 0x40, 0x42, 140}), hover_k(r, h, 8));
       // every tab rounded and on one top line, so the sliding accent (under the
       // labels) lines up with each tab it passes; the active one joins the panel
       batch.rrect({r.x, r.y, r.w, r.h + S(6)}, S(6), bg);  // bottom hidden under the panel
-      if (clicked(r, ModalL) && !act) {
+      if (clicked(r, SL) && !act) {
         settings_prev_tab = settings_tab;
         settings_tab = i;
         settings_tab_t = now_ms;
@@ -4976,7 +7381,7 @@ struct App::Impl {
     if (tab_ind_w.pos == 0) tab_ind_x.pos = tab_ind_x.target, tab_ind_w.pos = tab_ind_w.target;
     tab_ind_x.step(anim_dt);
     tab_ind_w.step(anim_dt);
-    batch.rrect({tab_ind_x.pos, tab_y + tab_h - S(6), tab_ind_w.pos, S(3)}, S(1.5f), accent);
+    batch.rrect({tab_ind_x.pos, at.y + tab_h - S(6), tab_ind_w.pos, S(3)}, S(1.5f), accent);
     batch.flush(ren);
 
     // content: slides in from the side of the previous tab, and fades in
@@ -4994,7 +7399,7 @@ struct App::Impl {
       c.a = uint8_t(float(c.a) * std::clamp(ca, 0.f, 1.f));
       return c;
     };
-    const bool row_input_ok = over && top_layer == ModalL;
+    const bool row_input_ok = over && top_layer == SL;
     auto section = [&](std::string_view t) {
       y += S(4);
       text.draw(Font::Small, t, x0, y, fade(acc_text()));
@@ -5002,7 +7407,10 @@ struct App::Impl {
     };
     // a row: label (+ optional hint below), control on the right
     auto toggle = [&](std::string_view label, bool& v, std::string_view hint = {}) {
-      const float lh = text.line_height(Font::Normal), hh = hint.empty() ? 0 : text.line_height(Font::Small);
+      // the text wraps short of the switch (narrow docked panels)
+      const int tw = int(std::max(S(60), x1 - S(36) - S(10) - x0));
+      const float lh = text.measure(Font::Normal, label, tw).h,
+                  hh = hint.empty() ? 0 : text.measure(Font::Small, hint, tw).h;
       const float rh = std::max(S(30), lh + hh + S(12));
       FRect row{content.x + S(6), y, content.w - S(12), rh};
       const bool h = row_input_ok && row.contains(in.mx, in.my);
@@ -5010,8 +7418,8 @@ struct App::Impl {
         batch.rrect(row, S(4), ui(Rgba{0xff, 0xff, 0xff, 12}));
         batch.flush(ren);
       }
-      text.draw(Font::Normal, label, x0, y + (rh - lh - hh) / 2, fade(ui(kWhite)));
-      if (hh) text.draw(Font::Small, hint, x0, y + (rh - lh - hh) / 2 + lh, fade(dimtxt));
+      text.draw(Font::Normal, label, x0, y + (rh - lh - hh) / 2, fade(ui(kWhite)), tw);
+      if (hh) text.draw(Font::Small, hint, x0, y + (rh - lh - hh) / 2 + lh, fade(dimtxt), tw);
       // switch
       const float sw = S(36), sh = S(20);
       FRect sr{x1 - sw, y + (rh - sh) / 2, sw, sh};
@@ -5123,23 +7531,98 @@ struct App::Impl {
     };
 
     switch (settings_tab) {
-      case 0: {  // Chat
-        section("CHAT");
-        toggle("Show timestamps in chat", prefs.chat_timestamps);
-        toggle("Show user IDs in chat", prefs.chat_ids);
-        toggle("Color messages like names", prefs.chat_text_color, "Message text uses the sender's name color");
-        toggle("Unspoiler", prefs.unspoiler, "Show spoilers as red text; hover for the normal look");
-        toggle("No chat colors", prefs.chat_no_colors, "Names and messages in plain white");
-        toggle("Hide chat", prefs.chat_hide, "Only the message box stays; Enter still opens chat");
-        toggle("Cancel DMs when recipient leaves", prefs.cancel_dms);
-        section("CONVENIENCE");
+      case 0: {  // General
+        section("LAYOUT");
+        bool side = docks[0].open;
+        if (toggle("Show the sidebar", side, "The left panels (Tab)")) toggle_dock(0);
+        bool side2 = docks[1].open;
+        if (toggle("Show the secondary sidebar", side2, "The right panels (Shift+Tab)")) toggle_dock(1);
+        section("ROOMS");
+        toggle("Rejoin the last room on launch", prefs.rejoin_room, "Off: vibempp starts in the lobby");
+        if (is_staff() || prefs.hide_hidden_rooms)
+          toggle("Hide hidden rooms", prefs.hide_hidden_rooms,
+                 "Staff: leave rooms that aren't visible out of the room list, e.g. while screensharing");
+        section("CONSOLE");
+        toggle("Log chat to the console", prefs.console_log,
+               kWeb ? "Chat and the Log panel's events, in the browser's console (F12)"
+                    : "Chat and the Log panel's events, printed to the terminal vibempp runs in");
+        section("NOTIFICATIONS");
         toggle("Flash window on mentions & replies", prefs.flash_mention);
-        bool side = chat_sidebar;
-        if (toggle("Chat in a sidebar", side, "Docks chat on the left (also: the \u25E7 Chat button)"))
-          set_chat_sidebar(side);
+        section("DRAWINGS");
+        if (toggle("Show and make drawings", prefs.drawings,
+                   "From the MPP drawing userscript: Shift+drag to draw, Ctrl+drag to erase") &&
+            !prefs.drawings)
+          drawings_off();
+        section("SITE IMAGES");
+        info(img_crown ? "Crown, cursor and icons are loaded from " + site_dir
+                       : "Not found: " + site_dir + " (use --site-assets DIR)");
         break;
       }
-      case 1: {  // Piano
+      case 1: {  // Chat
+        section("MESSAGES");
+        if (choice("Style", {"Classic", "Discord"}, prefs.chat_style)) chat_sc.reset();
+        info(prefs.chat_style == 1 ? "Avatars, the name above each message, a sender's messages in a row grouped"
+                                   : "Like multiplayerpiano.net: name and message on one line");
+        toggle("Show timestamps", prefs.chat_timestamps);
+        toggle("Show user IDs", prefs.chat_ids);
+        toggle("Slide in new messages", prefs.chat_slide, "New messages rise into the chat from its bottom edge");
+        if (is_staff() || prefs.hide_spy_dms)
+          if (toggle("Hide others' DMs", prefs.hide_spy_dms,
+                     "Staff: DMs between other people (socialspy) stay out of chat, e.g. while screensharing"))
+            chat_sc.reset();
+        toggle("Color messages like names", prefs.chat_text_color, "Message text uses the sender's name color");
+        toggle("No chat colors", prefs.chat_no_colors, "Names and messages in plain white");
+        toggle("Unspoiler", prefs.unspoiler, "Show spoilers as red text; hover for the normal look");
+        section("CHAT BOX");
+        toggle("Hide chat", prefs.chat_hide, "Only the message box stays; Enter still opens chat");
+        toggle("Look buttons on floating chat", prefs.chat_toggles_float,
+               "The row of switches docked chat has (time, IDs, colors), on the chat over the piano too");
+        section("DMS");
+        toggle("Cancel DMs when recipient leaves", prefs.cancel_dms);
+        break;
+      }
+      case 2: {  // Room
+        section("PEOPLE");
+        toggle("Hide all bots", prefs.hide_bots, "Users tagged BOT: their name and cursor");
+        toggle("Show AFK badges", prefs.afk_badges, "A small AFK tag on the names of people who are away");
+        section("CURSORS");
+        toggle("Hide all cursors", prefs.hide_cursors);
+        if (toggle("Show your own cursor", prefs.own_cursor)) apply_prefs();
+        toggle("Only move cursor with Shift pressed", prefs.cursor_shift_only,
+               "Others see your cursor move only while you hold Shift");
+        if (toggle("Smooth cursors", prefs.smooth_cursors, "Glide other players' cursors between updates"))
+          apply_prefs();
+        section("BACKGROUND");
+        toggle("Force background color(s)", prefs.dark_bg, "Your colors instead of each room's");
+        if (prefs.dark_bg) {  // the two colors: inner (center) and outer, hex, with swatches
+          const float lh = text.line_height(Font::Normal), fh = S(26), fw = S(96);
+          auto bg_field = [&](const char* label, std::string& f, Rgba& c, Rgba def) {
+            text.draw(Font::Normal, label, x0, y + (fh - lh) / 2, fade(ui(kWhite)));
+            if (f.empty() && focus != &f) f = to_hex(c);
+            const bool reset = !(c.r == def.r && c.g == def.g && c.b == def.b);
+            const float rw = button_w("Reset");
+            const float fx = x1 - fw - S(34) - (reset ? rw + S(6) : 0);
+            field({fx, y, fw, fh}, f, SL, false, to_hex(def));
+            if (Rgba v; parse_hex_color(f, v)) c = v;
+            batch.rrect({fx + fw + S(6), y, S(28), fh}, S(4), fade(c));
+            batch.flush(ren);
+            if (reset && button({x1 - rw, y, rw, fh}, "Reset", SL)) {
+              c = def;
+              f = to_hex(def);
+            }
+            y += fh + S(8);
+          };
+          bg_field("Color", f_bg1, force_bg1, kForceBg1);
+          bg_field("Color 2", f_bg2, force_bg2, kForceBg2);
+        }
+        toggle("Snowflakes", prefs.snowflakes);
+        section("PLAYER COUNT");
+        toggle("Show \"people are playing\"", prefs.player_count, "The room's player count, like the site's");
+        if (prefs.player_count)
+          choice("Position", {"Bottom left", "Bottom right", "Top left", "Top right"}, prefs.player_count_pos);
+        break;
+      }
+      case 3: {  // Sound: the piano, the audio, MIDI
         section("PIANO");
         toggle("Show piano notes", prefs.piano_notes);
         toggle("Hide piano", prefs.piano_hide);
@@ -5167,9 +7650,28 @@ struct App::Impl {
           text.draw(Font::Bold, b, minus.x + bw + (S(56) + bw - bw - ts.w) / 2 + S(0), y + (rh - lh) / 2, fade(ui(kWhite)));
           y += rh;
         }
-        break;
-      }
-      case 2: {  // MIDI
+        section("AUDIO");
+        {
+          const float rh = S(34), lh = text.line_height(Font::Normal);
+          text.draw(Font::Normal, "Volume", x0, y + (rh - lh) / 2, fade(ui(kWhite)));
+          const float tw = std::min(S(180), x1 - x0 - S(200));
+          if (audio.is_open()) volume_control(x1 - volume_control_w(tw), y + rh / 2, tw, SL, 3);
+          else text.draw(Font::Small, "audio is off", x1 - S(80), y + (rh - lh) / 2, fade(dimtxt));
+          y += rh;
+        }
+        if (audio.is_open()) {
+          if (action("Instrument: " + audio.sound_name(), "Choose…")) {
+            close_settings(true);
+            sound_list_open = true;
+            if (auto a = anchors.find("sound-btn"); a != anchors.end()) sound_anchor_x = a->second.x;
+            sf_files = AudioOut::find_soundfonts();
+            return;
+          }
+          char b[160];
+          std::snprintf(b, sizeof b, "%d Hz · %d-frame buffer (%.1f ms) · up to %d voices", 48000, opt.audio_frames,
+                        opt.audio_frames / 48.0, opt.max_voices);
+          info(b);
+        }
         section("MIDI INPUT");
         if (toggle("Disable MIDI drum channel (channel 10)", prefs.midi_no_drums)) apply_prefs();
         section("MIDI OUTPUT");
@@ -5189,32 +7691,7 @@ struct App::Impl {
         }
         break;
       }
-      case 3: {  // Audio
-        section("OUTPUT");
-        {
-          const float rh = S(34), lh = text.line_height(Font::Normal);
-          text.draw(Font::Normal, "Volume", x0, y + (rh - lh) / 2, fade(ui(kWhite)));
-          const float tw = std::min(S(180), x1 - x0 - S(200));
-          if (audio.is_open()) volume_control(x1 - volume_control_w(tw), y + rh / 2, tw, ModalL, 3);
-          else text.draw(Font::Small, "audio is off", x1 - S(80), y + (rh - lh) / 2, fade(dimtxt));
-          y += rh;
-        }
-        if (audio.is_open()) {
-          if (action("Instrument: " + audio.sound_name(), "Choose…")) {
-            close_settings(true);
-            sound_list_open = true;
-            if (auto a = anchors.find("sound-btn"); a != anchors.end()) sound_anchor_x = a->second.x;
-            sf_files = AudioOut::find_soundfonts();
-            return;
-          }
-          char b[160];
-          std::snprintf(b, sizeof b, "%d Hz · %d-frame buffer (%.1f ms) · up to %d voices", 48000, opt.audio_frames,
-                        opt.audio_frames / 48.0, opt.max_voices);
-          info(b);
-        }
-        break;
-      }
-      case 4: {  // Performance
+      case 5: {  // Performance
         section("RENDERING");
         if (toggle("VSync", prefs.vsync, "Off lowers latency; the frame rate limit below still applies")) apply_prefs();
         {
@@ -5224,8 +7701,6 @@ struct App::Impl {
             if (caps[i] == prefs.fps_cap) idx = i;
           if (choice("Frame rate limit", {"Off", "30", "60", "120", "144", "240"}, idx)) prefs.fps_cap = caps[idx];
         }
-        if (toggle("Smooth cursors", prefs.smooth_cursors, "Glide other players' cursors between updates"))
-          apply_prefs();
         toggle("Reduce motion", prefs.reduce_motion, "No slide/fade animations or name hops");
         toggle("Show performance overlay (F3)", show_stats);
         char b[160];
@@ -5234,28 +7709,7 @@ struct App::Impl {
         info(b);
         break;
       }
-      case 5: {  // Misc
-        section("ROOMS");
-        toggle("Rejoin the last room on launch", prefs.rejoin_room, "Off: vibempp starts in the lobby");
-        section("VIEW");
-        toggle("Force dark background", prefs.dark_bg);
-        toggle("Hide all cursors", prefs.hide_cursors);
-        if (toggle("Show your own cursor", prefs.own_cursor)) apply_prefs();
-        toggle("Only move cursor with Shift pressed", prefs.cursor_shift_only,
-               "Others see your cursor move only while you hold Shift");
-        toggle("Hide all bots", prefs.hide_bots, "Users tagged BOT: their name and cursor");
-        toggle("Snowflakes", prefs.snowflakes);
-        section("DRAWINGS");
-        if (toggle("Show and make drawings", prefs.drawings,
-                   "From the MPP drawing userscript: Shift+drag to draw, Ctrl+drag to erase") &&
-            !prefs.drawings)
-          drawings_off();
-        section("SITE IMAGES");
-        info(img_crown ? "Crown, cursor and icons are loaded from " + site_dir
-                       : "Not found: " + site_dir + " (use --site-assets DIR)");
-        break;
-      }
-      case 6: {  // Appearance
+      case 4: {  // Appearance
         section(kWeb ? "SIZE" : "WINDOW");
         if (!kWeb && toggle("Fullscreen", prefs.fullscreen, "F11 or Alt+Enter")) apply_prefs();
         if (slider(1, "UI scale", prefs.ui_scale, kUiScaleMin, kUiScaleMax, 0.05f,
@@ -5265,6 +7719,14 @@ struct App::Impl {
           if (opt.persist) cfg.save();
         }
         info("Ctrl+= and Ctrl+- also change it; Ctrl+0 resets to 100%.");
+        section("LAYOUT");
+        {
+          int bp = prefs.bar_top ? 1 : 0;
+          if (choice("Bar position", {"Bottom", "Top"}, bp)) {
+            prefs.bar_top = bp == 1;
+            close_popups();  // they open from where the bar was
+          }
+        }
         section("ICONS");
         toggle("Show button icons", prefs.button_icons,
                icons.empty() ? "mpp-icons not found (~/Documents/mpp-icons or config icons_dir)"
@@ -5275,8 +7737,8 @@ struct App::Impl {
           if (choice("Mode", {"Dark", "Light"}, idx)) prefs.light_theme = idx == 1;
         }
         section("TEXT");
-        if (choice("Text shadow", {"Site", "Soft", "Dark", "Off"}, prefs.text_shadow)) apply_text_shadow();
-        info("Site: like multiplayerpiano.net (grey, 1 px). Soft: fainter. Dark: black. Off: none.");
+        if (choice("Text shadow", {"Default", "Soft", "Dark", "Off"}, prefs.text_shadow)) apply_text_shadow();
+        info("Default: grey, 1 px. Soft: fainter. Dark: black. Off: none.");
         section("UI COLOR");
         info("Used for highlights, selections, switches and the active tab.");
         {
@@ -5308,7 +7770,7 @@ struct App::Impl {
           text.draw(Font::Normal, "Custom (hex)", x0, y + (fh - lh) / 2, fade(ui(kWhite)));
           if (f_ui_color.empty() && focus != &f_ui_color) f_ui_color = to_hex(ui_accent);
           const float fw = S(110);
-          field({x1 - fw - S(34), y, fw, fh}, f_ui_color, ModalL, false, "#4a90d9");
+          field({x1 - fw - S(34), y, fw, fh}, f_ui_color, SL, false, "#4a90d9");
           Rgba c;
           if (parse_hex_color(f_ui_color, c)) ui_accent = c;
           batch.rrect({x1 - S(28), y, S(28), fh}, S(4), fade(ui_accent));
@@ -5319,14 +7781,14 @@ struct App::Impl {
         {
           bool demo = true;
           FRect b1{x0, y, S(90), S(28)};
-          button(b1, "Active", ModalL, true, true);
-          button({x0 + S(100), y, S(90), S(28)}, "Button", ModalL, true, false);
-          checkbox(x0 + S(206), y + S(7), "Checked", demo, ModalL);
+          button(b1, "Active", SL, true, true);
+          button({x0 + S(100), y, S(90), S(28)}, "Button", SL, true, false);
+          checkbox(x0 + S(206), y + S(7), "Checked", demo, SL);
           y += S(40);
         }
         break;
       }
-      case 7: {  // Hats (github.com/Hri7566/hats): shown to people using the hats script or vibempp
+      case 6: {  // Hats (github.com/Hri7566/hats): shown to people using the hats script or vibempp
         section("YOUR HAT");
         if (!hats_on()) {
           text.draw(Font::Small,
@@ -5339,24 +7801,34 @@ struct App::Impl {
         text.draw(Font::Small, "Others with the MPP hats script (or vibempp) see it on your name, cursor and chat.", x0, y,
                   fade(dimtxt), int(x1 - x0));
         y += text.measure(Font::Small, "x", int(x1 - x0)).h + S(10);
+        // Two parts: the preview (pinned) and the grid (scrolls by itself). Side by side when
+        // there's room, else the preview above the grid. The tab itself doesn't scroll.
+        settings_sc.target = settings_sc.pos = 0;
+        const float bottom = content.y + content.h - S(10);
+        const bool wide = x1 - x0 >= S(520);
+        const float pw = wide ? S(210) : x1 - x0;
+        const FRect pbox{x0, y, pw, wide ? std::max(S(150), std::min(S(220), bottom - y)) : S(64)};
         {  // preview: your name badge and cursor label wearing the hovered hat (else your own)
           const std::string& pid = hat_hovered.empty() ? my_hat : (hat_hovered == "-" ? std::string() : hat_hovered);
           const SiteImg* hat = pid.empty() ? nullptr : hat_image(pid);
           const Participant* me = client.online() ? client.find(client.own_id()) : nullptr;
           const std::string nm = me && !me->name.empty() ? me->name : "Anonymous";
           const Rgba col = me ? me->color : Rgba{0x55, 0x55, 0x55, 255};
-          const FRect box{x0, y, x1 - x0, S(64)};
+          const FRect box = pbox;
           batch.rrect(box, S(6), fade(ui(Rgba{0x00, 0x00, 0x00, 70})));
-          // name badge, like the top bar: the hat 4 px in, 8 px up
           const auto ns = text.measure(Font::Normal, nm);
           const float bh = ns.h + S(6);
-          const FRect badge{box.x + S(24), box.y + (box.h - bh) / 2 + S(4), ns.w + S(14), bh};
-          batch.rrect(badge, S(3), fade(col));
+          // name badge, like the top bar: the hat 4 px in, 8 px up
+          const float bw = ns.w + S(14);
+          const FRect badge = wide ? FRect{box.x + (box.w - bw) / 2, box.y + box.h * 0.36f - bh / 2, bw, bh}
+                                   : FRect{box.x + S(24), box.y + (box.h - bh) / 2 + S(4), bw, bh};
           // cursor label, like on the piano: the hat right after the name
-          const float cx = badge.x + badge.w + S(48), cy = box.y + S(8);
           const float lh = ns.h + S(2), hs = hat ? std::round(lh * 16.f / 18.f) : 0.f;
-          const float lx = cx + S(10), ly = cy + S(24);
           const float lw = ns.w + S(10) + (hat ? hs - S(5) : 0.f);
+          const float cx = wide ? box.x + (box.w - lw) / 2 - S(10) : badge.x + badge.w + S(48);
+          const float cy = wide ? box.y + box.h * 0.6f : box.y + S(8);
+          const float lx = cx + S(10), ly = cy + S(24);
+          batch.rrect(badge, S(3), fade(col));
           batch.rrect({lx, ly, lw, lh}, S(3), fade(col));
           batch.flush(ren);
           if (img_cursor) blit(img_cursor, cx - S(2) * 1.15f, cy - S(2) * 1.15f, 1.15f, ca);
@@ -5366,27 +7838,42 @@ struct App::Impl {
             blit(*hat, badge.x + S(4), badge.y - S(8), 1, ca);
             blit(*hat, lx + S(5) + ns.w, ly - std::round(hs * 6.f / 16.f), hs / S(16), ca);
           }
-          std::string cap = "Your hat";
-          const std::string& shown = hat_hovered.empty() ? my_hat : (hat_hovered == "-" ? std::string() : hat_hovered);
           std::string shown_name = "None";
           for (const auto& [hid, hn] : hat_list)
-            if (hid == shown) shown_name = hn;
-          cap = (hat_hovered.empty() ? "Your hat: " : "Preview: ") + shown_name;
-          const auto cs = text.measure(Font::Small, cap);
-          text.draw(Font::Small, cap, box.x + box.w - cs.w - S(10), box.y + S(6), fade(dimtxt));
-          y += box.h + S(12);
+            if (hid == pid) shown_name = hn;
+          const std::string cap = (hat_hovered.empty() ? "Your hat: " : "Preview: ") + shown_name;
+          const int cw = int(box.w - S(16));
+          const auto cs = text.measure(Font::Small, cap, cw);
+          if (wide) text.draw(Font::Small, cap, box.x + (box.w - std::min(cs.w, float(cw))) / 2, box.y + S(8), fade(dimtxt), cw);
+          else text.draw(Font::Small, cap, box.x + box.w - cs.w - S(10), box.y + S(6), fade(dimtxt));
         }
+        // the grid, in its own scrolling area
+        const FRect area = wide ? FRect{x0 + pw + S(12), y, x1 - x0 - pw - S(12), bottom - y}
+                                : FRect{x0, y + pbox.h + S(10), x1 - x0, bottom - (y + pbox.h + S(10))};
         std::string hovered_now;
         const float name_lh = text.line_height(Font::Small);
         const float tw = S(88), th = S(6) + S(32) + S(4) + 2 * name_lh + S(5), g = S(4);
-        const int cols = std::max(1, int((x1 - x0 + g) / (tw + g)));
-        const float gx = x0 + ((x1 - x0) - (float(cols) * (tw + g) - g)) / 2;
+        const float gw = area.w - S(8);  // room for the scrollbar
+        const int cols = std::max(1, int((gw + g) / (tw + g)));
+        const int rows = (int(hat_list.size()) + 1 + cols - 1) / cols;
+        const float grid_h = float(rows) * (th + g);
+        const bool over_grid = row_input_ok && area.contains(in.mx, in.my);
+        if (over_grid && in.wheel != 0) {
+          hat_sc.target -= in.wheel * S(60);
+          in.wheel = 0;
+        }
+        hat_sc.target = std::clamp(hat_sc.target, 0.f, std::max(0.f, grid_h - area.h));
+        hat_sc.step(anim_dt);
+        const SDL_Rect gclip{int(area.x), int(std::max(area.y, content.y)), int(area.w),
+                             int(std::max(0.f, std::min(area.y + area.h, content.y + content.h) - std::max(area.y, content.y)))};
+        SDL_SetRenderClipRect(ren, &gclip);
+        const float gx = area.x + (gw - (float(cols) * (tw + g) - g)) / 2, gy = area.y - hat_sc.pos;
         for (int i = 0; i <= int(hat_list.size()); i++) {
           const std::string id = i == 0 ? std::string() : hat_list[size_t(i - 1)].first;
           const std::string name = i == 0 ? std::string("None") : hat_list[size_t(i - 1)].second;
-          const FRect t{gx + float(i % cols) * (tw + g), y + float(i / cols) * (th + g), tw, th};
-          if (t.y + t.h < content.y || t.y > content.y + content.h) continue;  // off screen
-          const bool sel = id == my_hat, h = row_input_ok && t.contains(in.mx, in.my);
+          const FRect t{gx + float(i % cols) * (tw + g), gy + float(i / cols) * (th + g), tw, th};
+          if (t.y + t.h < area.y || t.y > area.y + area.h) continue;  // scrolled out
+          const bool sel = id == my_hat, h = over_grid && t.contains(in.mx, in.my);
           const float hk = hover_k(src_hash(id) * 7ull + 77, h);
           if (h) hovered_now = id.empty() ? "-" : id;
           if (sel) batch.rrect(t, S(5), fade(acc_dim(0.25f)));
@@ -5437,8 +7924,14 @@ struct App::Impl {
           }
         }
         hat_hovered = hovered_now;
-        const int rows = (int(hat_list.size()) + 1 + cols - 1) / cols;
-        y += float(rows) * (th + g) + S(8);
+        SDL_SetRenderClipRect(ren, &clip);
+        if (grid_h > area.h + 1) {  // the grid's scrollbar
+          const float sbh = area.h * area.h / grid_h;
+          const float sby = area.y + (area.h - sbh) * (hat_sc.pos / std::max(1.f, grid_h - area.h));
+          batch.rrect({area.x + area.w - S(4), sby, S(3), sbh}, S(1.5f), ui(Rgba{0xff, 0xff, 0xff, 60}));
+          batch.flush(ren);
+        }
+        y = content.y + content.h - S(20);  // exactly fills the tab: it has nothing else to scroll
         break;
       }
       default: {  // Account
@@ -5457,11 +7950,11 @@ struct App::Impl {
         const float fw = x1 - x0, fh = S(26);
         text.draw(Font::Normal, "Server URL (reconnects on OK)", x0, y, fade(ui(kWhite)));
         y += S(20);
-        field({x0, y, fw, fh}, f_url, ModalL);
+        field({x0, y, fw, fh}, f_url, SL);
         y += fh + S(10);
         text.draw(Font::Normal, "Token (stored in your config file)", x0, y, fade(ui(kWhite)));
         y += S(20);
-        field({x0, y, fw, fh}, f_token, ModalL, true, "(none — server assigns one)");
+        field({x0, y, fw, fh}, f_token, SL, true, "(none — server assigns one)");
         y += fh + S(12);
         section("YOU");
         if (action("Name and color", "Change…")) {
@@ -5487,20 +7980,21 @@ struct App::Impl {
     const float bw = S(96), bh = S(32);
     FRect ok{box.x + box.w - bw - S(12), box.y + box.h - bh - S(11), bw, bh};
     {
-      const bool h = hit(ok, ModalL);
-      batch.rrect(ok, S(5), mix(ui(Rgba{0x11, 0x11, 0x11, 255}), ui(Rgba{0x22, 0x22, 0x22, 255}), hover_k(ok, h, 11)));
-      batch.rring(ok, S(5), std::max(1.f, S(1)), ui(Rgba{0x44, 0x44, 0x44, 255}));
+      const bool h = hit(ok, SL);
+      batch.rrect(ok, S(5), mix(acc(235), mix(acc(235), kWhite, 0.15f), hover_k(ok, h, 11)));  // the main action: accent
       batch.flush(ren);
-      const auto ts = text.measure(Font::Large, "Ok");
-      text.draw(Font::Large, "Ok", ok.x + (ok.w - ts.w) / 2, ok.y + (ok.h - ts.h) / 2, ui(kWhite));
-      if (clicked(ok, ModalL)) {
-        submit_modal();
+      const char* okl = dk ? "Apply" : "Ok";
+      const auto ts = text.measure(Font::Large, okl);
+      text.draw(Font::Large, okl, ok.x + (ok.w - ts.w) / 2, ok.y + (ok.h - ts.h) / 2, ui(kWhite));
+      if (clicked(ok, SL)) {
+        if (dk) apply_settings();
+        else submit_modal();
         return;
       }
     }
     text.draw(Font::Small, "Changes apply right away.", box.x + S(16), ok.y + (bh - text.line_height(Font::Small)) / 2,
               ui(Rgba{0x77, 0x77, 0x77, 255}));
-    if (in.pressed && !in.consumed) {
+    if (!dk && in.pressed && !in.consumed) {
       if (!box.contains(in.mx, in.my)) close_settings(false);
       in.consumed = true;
     }
@@ -5529,10 +8023,16 @@ struct App::Impl {
       if (!modal_tex) return draw_modal();  // no render targets: draw directly
       SDL_Texture* prev = SDL_GetRenderTarget(ren);
       SDL_SetRenderTarget(ren, modal_tex);
+      // each render target keeps its own clip and viewport across frames: a dialog that
+      // returned early with a clip set (Settings opening the antibot page) would cut the
+      // next one's backdrop down to that rectangle. Start clean, and leave clean.
+      SDL_SetRenderViewport(ren, nullptr);
+      SDL_SetRenderClipRect(ren, nullptr);
       SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
       SDL_RenderClear(ren);
       draw_modal();
       batch.flush(ren);
+      SDL_SetRenderClipRect(ren, nullptr);
       SDL_SetRenderTarget(ren, prev);
       modal_tex_ok = true;
     }
@@ -5550,6 +8050,7 @@ struct App::Impl {
     if (modal == Modal::Login) return draw_login();
     if (modal == Modal::Antibot) return draw_antibot_page();
     if (modal == Modal::Settings) return draw_settings();
+    if (modal == Modal::RoomSettings) return draw_room_settings_modal();
     if (modal == Modal::None) return;
     const float ap = appear(modal_open_t, 180);
     batch.rect(0, 0, float(W), float(H), {0, 0, 0, uint8_t(120 * ap)});
@@ -5558,16 +8059,46 @@ struct App::Impl {
     const int pwrap = int(mw0 - S(32));
     const float prompt_h = text.measure(Font::Normal, prompt_text, pwrap).h;
     float mh = modal == Modal::NewRoom        ? S(150)
-               : modal == Modal::RoomSettings ? S(300)
                : modal == Modal::UserSettings ? S(210)
                : modal == Modal::Settings     ? S(210)
                : modal == Modal::SiteBan      ? S(370) + (ban_error.empty() ? 0 : S(18))
                                               : S(104) + prompt_h + (prompt_field ? S(34) : 0);
     FRect box{(float(W) - mw) / 2, (float(H) - mh) / 2 + (1 - ap) * S(20), mw, mh};
+    // moved by its title (the ones that don't dock: a question stays a dialog)
+    if (modal_moving) {
+      if (!in.held) modal_moving = false;
+      else {
+        modal_dx = modal_dx0 + (in.mx - modal_mx0);
+        modal_dy = modal_dy0 + (in.my - modal_my0);
+      }
+    }
+    box.x = std::clamp(box.x + modal_dx, S(40) - box.w, float(W) - S(40));
+    box.y = std::clamp(box.y + modal_dy, 0.f, float(H) - S(40));
     batch.rrect({box.x + S(3), box.y + S(5), box.w, box.h}, S(10), {0, 0, 0, uint8_t(80 * ap)});  // shadow
     batch.rrect(box, S(10), ui(Rgba{0x1c, 0x1c, 0x1e, 222}));  // translucent: the room shows through
     batch.rring(box, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 40}));
     batch.flush(ren);
+    {  // the title: drag it (into a sidebar or out over the room, for the ones that can be panels); ⇥ docks
+      const Pane mp = pane_of(modal);
+      const bool dockable = modal == Modal::NewRoom || modal == Modal::UserSettings || modal == Modal::SiteBan;
+      if (dockable && dock_button({box.x + box.w - S(40), box.y + S(10), S(28), S(26)}, ModalL)) {
+        dock_default(mp);
+        return;
+      }
+      const FRect tr{box.x, box.y, box.w - (dockable ? S(44) : 0.f), S(40)};
+      if (hit(tr, ModalL)) want_hand = true;
+      if (clicked(tr, ModalL)) {
+        if (dockable) {
+          pdrag = {true, false, mp, in.mx + view_off, in.my};
+        } else {
+          modal_moving = true;
+          modal_mx0 = in.mx;
+          modal_my0 = in.my;
+          modal_dx0 = modal_dx;
+          modal_dy0 = modal_dy;
+        }
+      }
+    }
     const Rgba dark = ui(Rgba{0xee, 0xee, 0xee, 255});
     float x = box.x + S(16), y = box.y + S(14);
     const float fw = mw - S(32), fh = S(24);
@@ -5581,21 +8112,6 @@ struct App::Impl {
       field({x, y, fw, fh}, f_room_name, ModalL, false, "Room name");
       y += fh + S(10);
       checkbox(x, y, "Visible in room list", f_visible, ModalL);
-    } else if (modal == Modal::RoomSettings) {
-      text.draw(Font::Large, "Room Settings", x, y, dark);
-      y += S(30);
-      checkbox(x, y, "Visible", f_visible, ModalL);
-      checkbox(x + fw / 2, y, "Chat enabled", f_chat, ModalL);
-      y += S(22);
-      checkbox(x, y, "Only owner can play", f_crownsolo, ModalL);
-      checkbox(x + fw / 2, y, "No cussing", f_nocuss, ModalL);
-      y += S(28);
-      label("Inner color / outer color (hex)");
-      field({x, y, fw / 2 - S(4), fh}, f_color, ModalL, false, "#3b5054");
-      field({x + fw / 2 + S(4), y, fw / 2 - S(4), fh}, f_color2, ModalL, false, "(none)");
-      y += fh + S(10);
-      label("User limit (0-99)");
-      field({x, y, S(80), fh}, f_limit, ModalL);
     } else if (modal == Modal::Prompt) {
       text.draw(Font::Large, prompt_title, x, y, dark);
       y += S(30);
@@ -5651,14 +8167,10 @@ struct App::Impl {
                            : modal == Modal::SiteBan ? "Ban"
                            : modal == Modal::Prompt ? "OK"
                                                     : "Apply";
-    if (button({box.x + box.w - bw - S(12), by, bw, bh}, ok_label, ModalL)) submit_modal();
+    if (button({box.x + box.w - bw - S(12), by, bw, bh}, ok_label, ModalL, true, true)) submit_modal();
     if (button({box.x + box.w - 2 * bw - S(20), by, bw, bh}, "Cancel", ModalL)) {
       modal = Modal::None;
       set_focus(nullptr);
-    }
-    if (modal == Modal::RoomSettings && button({box.x + S(12), by, bw + S(10), bh}, "Drop crown", ModalL)) {
-      client.give_crown("");
-      modal = Modal::None;
     }
     if (modal == Modal::SiteBan) draw_ban_reason_list();
     if (in.pressed && !in.consumed) {
@@ -5774,7 +8286,7 @@ struct App::Impl {
   void draw_notifications(double now) {
     std::optional<Text::NoShadow> light_ns;
     if (prefs.light_theme) light_ns.emplace(text);  // no #444 smear under dark text
-    float y = S(50);
+    float y = top_inset() + S(50);
     // notices aimed at the same element stack upward instead of overlapping
     std::unordered_map<std::string, float> stack_top;
     for (size_t i = 0; i < notices.size();) {
@@ -5835,7 +8347,17 @@ struct App::Impl {
       }
       bool link_clicked = false;
       if (n.midi) {
-        link_clicked = draw_midi_body(r, r.y + S(6) + title_h, a);  // clicks in it don't close it
+        // its title carries it into a sidebar
+        const FRect tr{r.x, r.y, r.w - S(64), S(6) + title_h};
+        if (n.expires > now + 60000 &&
+            dock_button({r.x + r.w - S(56), r.y + S(6) + (title_txt_h - S(22)) / 2, S(22), S(22)}, Base, a)) {
+          dock_default(Pane::Midi);
+          link_clicked = true;
+        } else if (n.expires > now + 60000 && clicked(tr, Base)) {
+          pdrag = {true, false, Pane::Midi, tr.x + view_off, in.my};
+          link_clicked = true;
+        }
+        link_clicked = draw_midi_body(r, r.y + S(6) + title_h, a) || link_clicked;  // clicks in it don't close it
         if (n.expires > now + 60000) {  // sticky: a ✕ to close (and the MIDI In/Out button)
           // centred on the title text, above the rule
           const auto xs = text.measure(Font::Normal, "✕");
@@ -5849,6 +8371,10 @@ struct App::Impl {
                     with_alpha(xh ? ui(kWhite) : ui(Rgba{0x99, 0x99, 0x99, 255}), a));
           if (clicked(xb, Base)) n.expires = now + 200;
           link_clicked = true;
+          // like a popup: a press anywhere else closes it (its button toggles it itself)
+          if (in.pressed && top_layer == Base && !pdrag.active && !r.contains(in.mx, in.my) &&
+              !(tgt && tgt->contains(in.mx, in.my)))
+            n.expires = now + 200;
         }
       }
       for (const auto& pc : pieces) {
@@ -5905,7 +8431,7 @@ struct App::Impl {
                   vis.size(), transpose, client.server_offset());
     const int wrap = int(S(560));
     auto sz = text.measure(Font::Small, buf, wrap);
-    FRect r{float(W) - sz.w - S(20), float(H) - S(40) - sz.h - S(48), sz.w + S(12), sz.h + S(40)};
+    FRect r{float(W) - sz.w - S(20), float(H) - bottom_inset() - sz.h - S(48), sz.w + S(12), sz.h + S(40)};
     batch.rrect(r, S(4), {0, 0, 0, 180});
     // frame time graph (last 600 frames, 33 ms full scale)
     const float gx = r.x + S(6), gy = r.y + r.h - S(4), gw = r.w - S(12);
@@ -6050,7 +8576,6 @@ struct App::Impl {
       const std::string p = std::exchange(opt.open_panel, "");
       if (p == "rooms") {
         room_list_open = true;
-        client.subscribe_room_list(true);
       } else if (p.rfind("settings", 0) == 0) {  // settings or settings:TAB
         open_modal(Modal::Settings);
         if (p.size() > 9) {  // a number or a tab name ("settings:appearance")
@@ -6062,9 +8587,10 @@ struct App::Impl {
       }
       else if (p == "newroom") open_modal(Modal::NewRoom);
       else if (p == "roomsettings") open_modal(Modal::RoomSettings);
+      else if (p == "antibot") show_antibot_page();
       else if (p == "menu" && client.participants().size() > 1) {
         menu_participant = client.participants()[1]->id;
-        menu_anchor = {S(60), S(8), S(80), S(24)};
+        menu_anchor = {view_off + S(60), top_inset() + S(8), S(80), S(24)};
       } else if (p == "sounds") {
         sound_list_open = true;
         sound_anchor_x = S(400);
@@ -6075,6 +8601,11 @@ struct App::Impl {
       } else if (p == "midi" && midi.available()) {
         show_midi(true);  // the sticky MIDI In/Out dialog
       }
+    }
+    {  // the room list: subscribed while it's on screen (the popup or the docked panel)
+      const bool want = client.online() && (room_list_open || pane_shown(Pane::Rooms));
+      if (want != ls_on) client.subscribe_room_list(ls_on = want);
+      if (!client.online()) ls_on = false;
     }
     midi.set_direct_allowed(!client.prevents_playing() && client.quota().points() > client.quota().max() / 4);
 
@@ -6108,7 +8639,9 @@ struct App::Impl {
     prev_menu = menu_participant;
     prev_modal = modal;
     top_layer = modal != Modal::None                                             ? ModalL
-                : (room_list_open || sound_list_open || more_open || !menu_participant.empty()) ? Popup
+                : (room_list_open || sound_list_open || more_open || !menu_participant.empty() ||
+                   float_pane != Pane::Count)
+                    ? Popup
                                                                                    : Base;
     drawing_input(now_ms);  // Shift/Ctrl+drag: before the widgets and the piano see the press
     if (focus == &chat_input && !room_chat_on()) set_focus(nullptr);
@@ -6123,49 +8656,19 @@ struct App::Impl {
     bg_fade2.update(room_color2_target(), now, prefs.reduce_motion);
     layout();
     in.mx = raw_mx - view_off;  // main-view coordinates (the sidebar may have moved)
+    wins_pick();  // a free window under the mouse gets it, not what's beneath
+    if (win_hot < 0) resize_prepass();
+    float wheel_for_win = 0;
+    const bool mouse_to_win = win_hot >= 0 && !in.consumed;
+    if (mouse_to_win) {
+      wheel_for_win = std::exchange(in.wheel, 0.f);
+      in.consumed = true;
+    }
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
     SDL_RenderClear(ren);
-    const bool docked = view_off > 0.5f;
-    if (docked) {  // the chat sidebar, in window coordinates
-      const float save = in.mx;
-      in.mx = raw_mx;
-      // the room's background as usual, with chat in a floating panel over it (like the dialogs)
-      {
-        const SDL_Rect sc{0, 0, int(view_off), H};
-        SDL_SetRenderClipRect(ren, &sc);
-        batch.rect(0, 0, view_off, float(H), room_color2());  // beyond the gradient's edge
-        batch.flush(ren);
-        draw_background(view_off);
-        const FRect panel = sidebar_panel();
-        batch.rrect({panel.x + S(2), panel.y + S(4), panel.w, panel.h}, S(10), {0, 0, 0, 60});  // shadow
-        batch.rrect(panel, S(10), ui(Rgba{0x1c, 0x1c, 0x1e, 150}));
-        batch.rring(panel, S(10), std::max(1.f, S(1)), ui(Rgba{0xff, 0xff, 0xff, 34}));
-        batch.flush(ren);
-        SDL_SetRenderClipRect(ren, nullptr);
-      }
-      if (chat_sidebar) sidebar_resize_handle();  // before chat, so the edge gets the click first
-      SDL_Rect sc{0, 0, int(view_off), H};
-      SDL_SetRenderClipRect(ren, &sc);
-      if (room_chat_on()) draw_chat(now, true);
-      else {
-        const char* off = "Chat is off in this room";
-        const auto os = text.measure(Font::Normal, off);
-        text.draw(Font::Normal, off, std::max(S(12), (view_off - os.w) / 2), float(H) / 2 - os.h / 2,
-                  Rgba{0xaa, 0xaa, 0xaa, 255});
-      }
-      SDL_SetRenderClipRect(ren, nullptr);
-      if (chat_sidebar) {  // redraw the edge on top of the chat panel
-        const bool hot = sidebar_drag || std::fabs(raw_mx - view_off) <= S(5);
-        if (hot) {
-          batch.rect(view_off - S(1.5f), 0, S(3), float(H), acc(uint8_t(sidebar_drag ? 220 : 150)));
-          batch.flush(ren);
-        }
-      }
-      if (modal_alpha > 0) {
-        batch.rect(0, 0, view_off, float(H), {0, 0, 0, uint8_t(120 * modal_alpha)});
-        batch.flush(ren);
-      }
-      in.mx = save;
+    const bool docked = view_off > 0.5f || view_r > 0.5f;
+    if (docked) {  // the sidebars, in window coordinates; then the room between them
+      draw_docks(now);
       SDL_Rect vp{int(view_off), 0, W, H};
       SDL_SetRenderViewport(ren, &vp);
     }
@@ -6176,25 +8679,36 @@ struct App::Impl {
     draw_piano_spun(now);  // fades out with "Hide piano"
     draw_dropped_crown(now, false);  // its click first: it's drawn on top below
     draw_corner_info();
-    draw_names();
+    names_anim.target = pane_shown(Pane::People) ? 0.f : 100.f;  // the People panel lists them instead
+    names_anim.step(anim_dt);
+    if (names_anim.pos > 0) draw_names();
+    draw_player_count();
     draw_room_notice();  // under the cursors, like the site's z-order
     // cursors stay under the bottom bar (so a parked name tag can't hide a
     // button) and under open chat (so they don't cover messages)
     const bool chat_open = focus == &chat_input;
-    if (chat_open && !docked) draw_cursors();
-    {  // regular chat: slides down out of view as the sidebar opens, back up as it closes
-      const float sbw = sidebar_width(float(full_W) * sidebar_frac);
-      const float dock_k = std::clamp(view_off / std::max(1.f, sbw), 0.f, 1.f);
+    const bool chat_side = chat_docked();
+    if (chat_open && !chat_side) draw_cursors();
+    {  // regular chat: slides down out of view while chat is docked, back up when it isn't
+      chat_dock_anim.target = chat_side ? 100.f : 0.f;
+      chat_dock_anim.step(anim_dt);
+      const float dock_k = chat_dock_anim.pos / 100.f;
       if (dock_k < 0.999f) draw_chat_faded(now, dock_k * (float(H) - (py + wkh) + S(20)));
     }
-    if (!chat_open || docked) draw_cursors();
+    if (!chat_open || chat_side) draw_cursors();
     draw_bottom_bar();
     draw_dropped_crown(now, true);  // above the bar and cursors, like the site's
     draw_notifications(now);
     draw_drawings(now_ms);  // like the script's canvas: over the page, under popups here
+    if (mouse_to_win) {  // the windows' turn with the mouse
+      in.consumed = false;
+      in.wheel = wheel_for_win;
+    }
+    draw_wins(now);
     draw_room_list();
     draw_sound_list();
     draw_more_menu();
+    draw_float_pane(now);
     draw_participant_menu();
     draw_modal_faded();
     draw_stats();
@@ -6224,6 +8738,7 @@ struct App::Impl {
       }
     }
     if (docked) SDL_SetRenderViewport(ren, nullptr);
+    pane_drag_tick();  // a panel being carried: over everything
     if (in.released && mouse_key >= 0) {
       client.release(mouse_key);
       mouse_key = -1;
@@ -6238,13 +8753,23 @@ struct App::Impl {
     }
     SDL_RenderPresent(ren);
     // pointer over links, arrow otherwise (only switch when it changes)
-    if (cursor_hand && (want_hand != cursor_is_hand || want_resize != cursor_is_resize)) {
-      SDL_SetCursor(want_resize && cursor_resize ? cursor_resize : want_hand ? cursor_hand : cursor_arrow);
+    if (cursor_hand &&
+        (want_hand != cursor_is_hand || want_resize != cursor_is_resize || want_resize_ns != cursor_is_resize_ns ||
+         want_resize_nwse != cursor_is_resize_nwse)) {
+      SDL_SetCursor(want_resize_nwse && cursor_resize_nwse ? cursor_resize_nwse
+                    : want_resize_ns && cursor_resize_ns ? cursor_resize_ns
+                    : want_resize && cursor_resize     ? cursor_resize
+                    : want_hand                        ? cursor_hand
+                                                       : cursor_arrow);
       cursor_is_hand = want_hand;
       cursor_is_resize = want_resize;
+      cursor_is_resize_ns = want_resize_ns;
+      cursor_is_resize_nwse = want_resize_nwse;
     }
     want_hand = false;
     want_resize = false;
+    want_resize_ns = false;
+    want_resize_nwse = false;
     text.end_frame();
     const auto f3 = clk::now();
 
@@ -6304,7 +8829,49 @@ struct App::Impl {
 
   // Live messages that mention you, or reply to you, flag the window when it
   // is in the background (like the site's tab title).
+  // ---- the console: chat and the Log's events as lines of text ----
+  bool console_on() const { return prefs.console_log && opt.bench_seconds <= 0; }
+  static std::string clock_str(std::time_t t) {
+    std::tm tm{};
+    localtime_r(&t, &tm);
+    char b[16];
+    std::snprintf(b, sizeof b, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    return b;
+  }
+  static std::string short_id(const std::string& id) { return id.empty() ? std::string() : " (" + id.substr(0, 6) + ")"; }
+  void console_line(std::time_t t, const char* tag, const std::string& msg) {
+    std::fprintf(stdout, "[%s] [%s] %s\n", clock_str(t).c_str(), tag, msg.c_str());
+    std::fflush(stdout);
+  }
+  void console_chat(const ChatLine& l) {
+    if (!console_on() || l.history) return;  // the join-time history would repeat on every reconnect
+    const std::time_t t = l.t > 0 ? std::time_t(l.t / 1000) : std::time(nullptr);
+    const std::string nm = l.author_name.empty() ? "?" : l.author_name;
+    if (l.system) return console_line(t, "vibempp", l.text);
+    std::string who = nm + short_id(l.author_user_id.empty() ? l.author_id : l.author_user_id);
+    if (l.dm) {
+      const std::string other = (l.dm_other_name.empty() ? "?" : l.dm_other_name) + short_id(l.dm_other_user_id);
+      who = l.dm_outgoing ? "you → " + other : l.dm_others ? who + " → " + other : who + " → you";
+      return console_line(t, "dm", who + ": " + l.text);
+    }
+    console_line(t, "chat", who + ": " + l.text);
+  }
+  void console_log_entry(const LogEntry& e) {
+    if (!console_on()) return;
+    auto nm = [](const std::string& n) { return n.empty() ? std::string("?") : n; };
+    const std::string id = short_id(e.id);
+    switch (e.kind) {
+      case LogEntry::Join: console_line(e.t, "log", "→ " + nm(e.name) + id + " joined"); break;
+      case LogEntry::Leave: console_line(e.t, "log", "← " + nm(e.name) + id + " left"); break;
+      case LogEntry::Name: console_line(e.t, "log", nm(e.old_name) + id + " is now " + nm(e.name)); break;
+      case LogEntry::Color:
+        console_line(e.t, "log", nm(e.name) + id + " color " + to_hex(e.old_color) + " → " + to_hex(e.color));
+        break;
+      case LogEntry::Room: console_line(e.t, "log", "── " + e.name + " ──"); break;
+    }
+  }
   void on_chat(const ChatLine& l) {
+    console_chat(l);
     if (l.system || l.history || is_me(l.author_id)) return;
     bool mentioned = false;
     for (const auto& sp : formatted(l))
@@ -6536,6 +9103,7 @@ struct App::Impl {
     text.shutdown();
     free_site_images();
     if (modal_tex) SDL_DestroyTexture(modal_tex);
+    if (win_tex) SDL_DestroyTexture(win_tex);
     if (snow_tex) SDL_DestroyTexture(snow_tex);
     for (auto& sr : key_shadow)
       if (sr.tex) SDL_DestroyTexture(sr.tex);
@@ -6547,6 +9115,8 @@ struct App::Impl {
     if (cursor_hand) SDL_DestroyCursor(cursor_hand);
     if (cursor_arrow) SDL_DestroyCursor(cursor_arrow);
     if (cursor_resize) SDL_DestroyCursor(cursor_resize);
+    if (cursor_resize_ns) SDL_DestroyCursor(cursor_resize_ns);
+    if (cursor_resize_nwse) SDL_DestroyCursor(cursor_resize_nwse);
     SDL_DestroyWindow(win);
     SDL_Quit();
     return 0;
@@ -6601,5 +9171,9 @@ void App::on_channel() {
 }
 
 void App::on_participant_left(const Participant& p) { d_->part_left(p); }
+void App::on_participant_joined(const Participant& p) { d_->part_joined(p); }
+void App::on_participant_changed(const Participant& p, const std::string& old_name, const std::string& old_color) {
+  d_->part_changed(p, old_name, old_color);
+}
 
 }  // namespace mpp

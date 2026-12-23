@@ -39,28 +39,59 @@ renders with SDL3 (GPU-accelerated) and synthesizes its own piano sound.
   (`+ls`/`-ls`, with the site's no-chat/crownsolo icons), new room, room settings and drop/give crown for
   the owner, kickban, Play Alone like the site (a hidden `Room<random>` with an invite link), auto-reconnect.
   New rooms send only `visible`, so the server picks the color.
-- **Chat sidebar**: ◧ Chat (far left of the bottom bar) docks chat on the left, about 18% of the window;
-  the room view moves over beside it. An unsent message stays in the box when you close chat.
+- **Sidebars**, like VS Code's: ◧ Sidebar (far left of the bottom bar, or Tab) shows the primary sidebar on
+  the left, ◨ (far right, or Shift+Tab) the secondary one on the right; the room view sits between them.
+  Chat, Rooms, People, MIDI, Settings, Room (settings), Admin Panel (staff only), New Room, Name & Color and
+  Site Ban (staff) can be docked: each dialog has ⇥ and a draggable title (questions like "Clear chat?" only
+  move). Drag a tab onto
+  another panel to share its tabs, onto its top or bottom edge to split the sidebar (drag the divider to share
+  the height), onto a window edge to dock on that side, or out over the room to float it again (also ⇱).
+  Floating windows' titles drag into a sidebar too. Drag a sidebar's inner edge to resize it (double-click:
+  default width). The layout is saved. An unsent message stays in the box when you close chat.
+  Floating windows also have a ⇥ button that docks them. Docked People replaces the names along the top;
+  docked Chat has a row of switches for its settings (timestamps, IDs, name colors, …) along its top.
+- **Free windows**: drag a panel (its tab, or a dialog's title) over the room and drop it: it becomes a
+  window there. Move it by its title, resize it from its corner; ⇥ docks it, ✕ closes it. Dragged over a
+  sidebar it docks as usual. Panels in the ⋯ menu (and Settings, Room Settings, MIDI) close when chosen
+  again while showing, like VS Code's views. Windows grow in when opened and shrink away when closed
+  (off with Reduce motion); a window shown on a smaller screen is fitted to it without losing where you put it.
+- **Log** panel (⋯ menu, or dock it): people joining and leaving, and name and color changes, each kind
+  switchable (colors start off: rainbow names and bots with their ping in their name change constantly).
+  Each entry shows the person's short user ID; click it to copy the full one.
+- **Console**: chat (and DMs) and the Log's events are also printed as timestamped lines to the terminal, or
+  the browser console on the web (Settings → General → Log chat to the console, on by default).
+- **Room Settings** (dialog or panel): visible, hide who's here (`noindex`), chat, no cussing, only the
+  owner can play, allow bots (`allowBots`), the colors (the second one optional) previewed on the room
+  while you edit them, and the player limit. Apply lights up once something changed; read only unless
+  you own the room.
+- **Admin Panel** (staff only): the staff actions as a grid of buttons that fits its width, including
+  "Hide Hidden Rooms" (also in Settings → General), which leaves hidden rooms out of the room list for
+  screensharing, and "Hide Others' DMs" (also in Settings → Chat), which keeps DMs between other people
+  (socialspy) out of chat.
+- **AFK badges** like the site's, on the names of people who are away (Settings → Room to hide them).
 - **Volume**: speaker (click to mute), slider (drag or mouse wheel) and percentage, in the bottom bar
   and in the ♪ and Settings menus.
 - **Bottom bar**: on narrow windows the status text goes first, then the slider shrinks, then buttons
   that don't fit (and finally the volume) move into a "⋯" menu, so everything stays reachable.
 - **MIDI In/Out**: like the site's button and "MIDI Connections" dialog: every input and output listed,
   click one to switch it ON/OFF (inputs start on, outputs off; remembered per device). Outputs get every
-  note heard in the room (your own too, unless turned off in Settings → MIDI). Devices plugged in later
+  note heard in the room (your own too, unless turned off in Settings → Sound). Devices plugged in later
   show up by themselves.
 - **Staff controls**, shown only with the matching permission from `hi`, like the site: Clear Chat,
   Get Crown, Vanish, Room Settings anywhere (bottom bar); Give crown, Kickban, Site ban (with the site's
   reasons and durations), Set color, Set name (participant menu).
 - **Participant menu**: the full user ID (click to copy); click your own name for name and color.
-- **Settings** (tabbed, like the site's Client Settings): Chat (timestamps, user IDs, message text in the
-  sender's name color (on by default), no colors,
-  hide chat, cancel DMs, flash on mention, sidebar), Piano (note names, hide piano, auto sustain,
-  transpose), MIDI (ignore drum channel 10, device list), Audio (volume, instrument), Performance
-  (VSync, frame rate limit, smooth cursors, reduce motion, overlay), Misc (dark background, hide
-  cursors/bots, own cursor, "Only move cursor with Shift pressed", snowflakes, on by default in December; "Rejoin the last room on launch",
-  off by default, so vibempp starts in the lobby), Appearance (dark or light UI, one
-  accent color from presets or hex), Account (server URL, token).
+- **Settings** (tabbed, like the site's Client Settings): General (sidebars, "Rejoin the last room on
+  launch" (off: vibempp starts in the lobby), flash on mention, drawings), Chat (style: Classic, like the site, or Discord: avatars, the name above each
+  message, a sender's messages in a row grouped; timestamps, user IDs, new messages sliding in (on by default),
+  message text in the sender's name color (on by default), no colors, unspoiler, hide chat, the switches on
+  floating chat, cancel DMs), Room (hide bots, AFK badges, hide cursors, own cursor, "Only move cursor with
+  Shift pressed", smooth cursors, "Force background color(s)" with your two colors (the site's dark ones by
+  default), snowflakes, on by default in December; the site's "N people are playing", off by default, in a
+  corner of your choice), Sound (note names, hide piano, auto sustain, transpose,
+  volume, instrument, ignore MIDI drum channel 10, MIDI output, devices), Appearance (window, UI scale, the bar along
+  the bottom (default) or the top, dark or light UI, text shadow, accent color), Performance (VSync, frame rate limit, reduce motion, overlay),
+  Hats, Account (server URL, token).
   Saved in `~/.config/vibempp/config` (mode 0600).
 - **Room notices**: like the site, "This room is set to "only the owner can play."" / "no cussing." (and
   "lyrical notes." if a server sends that setting) fade in above the piano.
@@ -76,7 +107,7 @@ renders with SDL3 (GPU-accelerated) and synthesizes its own piano sound.
   (`+custom`, `hat_query` / `hat_query_reply` / `hat_change`; queries paced to 10/s for the server's custom
   quota). Hats show on name badges, cursors and chat; pick yours in Settings → Hats. Names come from
   `hats.yml` and images from `assets/` of a local checkout (`~/source/repos/hats`, or config `hats_dir`).
-- **Drawings** (off by default; Settings → Misc → "Show and make drawings"): the "Multiplayer Piano
+- **Drawings** (off by default; Settings → General → "Show and make drawings"): the "Multiplayer Piano
   Optimizations [Drawing]" userscript's `custom` protocol (`data.drawboard`, base64). Shows the lines,
   chains, triangles, ellipses, text and polygons others draw, fading out like the script. Shift+drag draws
   in your color, Ctrl+drag erases your own and others' shapes (like the script), sent in batches every
@@ -194,12 +225,12 @@ mpp-server), use `--url ws://host:port --origin ''`.
 | Backspace | toggle auto-sustain |
 | Enter / Esc | open chat and send / close |
 | F3 | performance overlay |
-| Tab | dock / undock chat in the sidebar (in a text box: complete an @mention, or leave the box) |
+| Tab / Shift+Tab | primary / secondary sidebar on/off (in a text box: complete an @mention, or leave the box) |
 | Shift+drag / Ctrl+drag | draw / erase (with Drawings on) |
 | F11 / Alt+Enter | fullscreen (desktop; also in Settings → Appearance) |
 | Ctrl + = / − / 0 | UI scale up / down / reset (also a slider in Settings → Appearance) |
 | click a name | mute notes/chat, DM, copy ID, staff actions (yours: name & color) |
-| ◧ Chat | chat sidebar on/off |
+| ◧ Sidebar / ◨ | primary / secondary sidebar on/off |
 | ♪ button | choose the sound (SoundFont or built-in piano) |
 
 ## Testing and benchmarking
@@ -214,7 +245,7 @@ VIDEO=offscreen tests/app_sweep.sh build 8 --no-vsync   # full app on the GPU, n
 # mock options: --admin (every staff permission; also lists hidden rooms and sends DMs between others, some bot-to-bot), --room-notices (crownsolo/no cussing/lyrical rooms),
 # --same-account (every client shares one participant id, like one account in several tabs), --hats (bots answer
 # hat queries with a hat), --custom-ids (bots get ids like "bot3", as some accounts do), --session-ids (participant "id" differs
-# from user "_id"), --notify-target '#piano' (a positioned server notification on join)
+# from user "_id"), --notify-target '#piano' (a positioned server notification on join), --afk (every third bot is away)
 ./build/vibempp --url ws://127.0.0.1:8765 --origin '' --stats
 
 # sanitizers / fuzzing

@@ -352,6 +352,7 @@ void MppClient::upsert_participant(const ParticipantInfo& pi) {
     fresh = true;
   }
   bool changed = fresh;
+  const std::string old_name = p->name, old_color = p->color_hex;
   if (!pi.user_id.empty()) p->user_id = pi.user_id;
   if (pi.has_name && pi.name != p->name) {
     p->name = pi.name;
@@ -383,6 +384,10 @@ void MppClient::upsert_participant(const ParticipantInfo& pi) {
   if (changed) {
     p->version++;
     ppl_version_++;
+  }
+  if (listener_) {
+    if (fresh) listener_->on_participant_joined(*p);
+    else if (p->name != old_name || p->color_hex != old_color) listener_->on_participant_changed(*p, old_name, old_color);
   }
 }
 

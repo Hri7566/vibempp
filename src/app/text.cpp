@@ -96,7 +96,7 @@ int string_width(TTF_Font* font, std::string_view t) {
   return w;
 }
 
-constexpr float kPt[int(Font::Count)] = {9.5f, 11.f, 11.f, 14.f, 11.f, 11.f, 10.5f};
+constexpr float kPt[int(Font::Count)] = {9.5f, 11.f, 11.f, 14.f, 11.f, 11.f, 10.5f, 19.f};
 
 template <size_t N>
 std::string first_existing(const char* const (&list)[N]) {
@@ -135,7 +135,8 @@ void Text::open_fonts() {
     std::string path = primary_regular_;
     int synth = TTF_STYLE_NORMAL;
     switch (Font(i)) {
-      case Font::Bold: path = primary_bold_; break;
+      case Font::Bold:
+      case Font::Huge: path = primary_bold_; break;
       case Font::Italic:
         if (!italic_.empty()) path = italic_;
         else synth = TTF_STYLE_ITALIC;

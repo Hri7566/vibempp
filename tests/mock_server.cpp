@@ -69,7 +69,9 @@ struct Opts {
 struct Participant {
   std::string id, name, color;
   float x = 200, y = 100;
+  bool afk = false;
 };
+bool g_afk = false;  // --afk: every third bot is away (the site's AFK tag)
 
 // --session-ids: participant ids ("id") differ from user ids ("_id"), like
 // MPP servers that use the participant id as a per-connection session id.
@@ -96,6 +98,7 @@ std::string participant_json(const Participant& p) {
   out::number_into(s, p.x, 2);
   s += ",\"y\":";
   out::number_into(s, p.y, 2);
+  if (p.afk) s += ",\"afk\":true";
   s += '}';
   return s;
 }
@@ -204,6 +207,7 @@ class Server {
     char c[8];
     std::snprintf(c, sizeof c, "#%06x", unsigned(rng_() & 0xFFFFFF));
     p.color = c;
+    p.afk = g_afk && i % 3 == 1;
     p.x = float(rng_() % 100);
     p.y = float(rng_() % 100);
     return p;
@@ -783,6 +787,7 @@ int main(int argc, char** argv) {
     else if (a == "--same-account") g_same_account = true;
     else if (a == "--custom-ids") g_custom_ids = true;
     else if (a == "--hats") g_hats = true;
+    else if (a == "--afk") g_afk = true;
     else if (a == "--notify-target") o.notify_target = next();
     else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());

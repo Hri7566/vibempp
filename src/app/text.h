@@ -14,7 +14,7 @@
 
 namespace mpp {
 
-enum class Font : uint8_t { Small, Normal, Bold, Large, Italic, BoldItalic, Mono, Count };
+enum class Font : uint8_t { Small, Normal, Bold, Large, Italic, BoldItalic, Mono, Huge, Count };  // Huge: bold, the site's big player count
 
 class Text {
  public:

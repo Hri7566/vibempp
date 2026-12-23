@@ -99,6 +99,11 @@ class MppClient {
     virtual void on_channel() {}
     virtual void on_token(const std::string& token) {}
     virtual void on_participant_left(const Participant& p) {}
+    // someone new in the list (also everyone in a room you join: compare channel ids)
+    virtual void on_participant_joined(const Participant& p) {}
+    // a participant's name or color changed (old values given)
+    virtual void on_participant_changed(const Participant& p, const std::string& old_name,
+                                        const std::string& old_color) {}
     // a "custom" message (after subscribe_custom): sender id and its data as JSON
     virtual void on_custom(const std::string& from, const std::string& data_json) {}
   };
